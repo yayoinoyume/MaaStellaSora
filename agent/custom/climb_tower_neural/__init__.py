@@ -1,5 +1,6 @@
 """Register lightweight callbacks; initialize the optional strategy on first use."""
 import json
+import os
 from pathlib import Path
 
 _runtime = None
@@ -16,6 +17,10 @@ class RuntimeCallback:
 
 def _bindings():
     return json.loads((Path(__file__).parent / "agent_bindings.json").read_text(encoding="utf-8"))
+
+
+def _profiling_enabled():
+    return os.getenv("MAA_NEURAL_PROFILE", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def register_lazy_callbacks():
@@ -60,6 +65,9 @@ def _register_lazy_callbacks():
     AgentServer.custom_action(PIPELINE_ACTION)(PipelineAction)
     _task_sink = TowerTaskSink()
     AgentServer.add_tasker_sink(_task_sink)
+    if _profiling_enabled():
+        from .profiler import install_agent_sinks
+        install_agent_sinks(AgentServer, TASK_ENTRY)
 
 
 def _load_supported_runtime():
@@ -83,6 +91,9 @@ def _load_supported_runtime():
         _runtime_callbacks[binding["name"]] = getattr(agent_callbacks, binding["handler"])(_runtime)
     AgentServer.add_context_sink(TowerContextSink(_runtime.collector))
     _task_sink.runtime = _runtime
+    if _profiling_enabled():
+        from .profiler import instrument_runtime
+        instrument_runtime(_runtime, _runtime_callbacks)
     _runtime.logger.debug("[神经网络] 独立 Agent 节点已注册；每次任务读取一次游戏当前预设。")
     return _runtime
 

@@ -1,0 +1,868 @@
+"""Opt-in performance profiler for the neural auto-tower task.
+
+Enabled only when ``MAA_NEURAL_PROFILE=1`` (or ``true`` / ``yes`` / ``on``).
+When disabled this module is never imported and adds zero runtime overhead.
+
+What it captures:
+1. MAA Framework C++ Pipeline / NextList / Recognition / Action / Tasker events
+   via ``ContextEventSink`` and ``TaskerEventSink`` (distinguishing waiting/polling
+   for game transitions vs actual recognition/action work).
+2. Python Agent CustomAction / CustomRecognition callbacks and ``ui_flow`` waits.
+3. Python -> MAA Framework C++ IPC calls (``run_recognition``, ``run_task``,
+   ``get_node_data``, ``override_pipeline``).
+4. Key Python compute / I/O phases (``ValueModel.decide``, ``Actor.read``,
+   ``JointRuntime.prepare_scoring``, ``FirstOfferBag.visit``, ``ResearchStore``).
+5. Optional lightweight in-process Python stack sampling (complementing external
+   ``py-spy --native`` and Windows ETW/WPR sampling).
+
+Outputs are written under ``debug/neural_profile/<session>/`` (or
+``MAA_NEURAL_PROFILE_DIR`` if set):
+- ``events.jsonl``: Crash-safe incremental event log.
+- ``timeline.json``: Chrome Trace / Perfetto UI compatible timeline.
+- ``profile_summary.json`` / ``profile_summary.md``: Critical-path breakdown.
+"""
+from __future__ import annotations
+
+import atexit
+from collections import Counter, defaultdict
+from datetime import datetime
+import functools
+import json
+import os
+from pathlib import Path
+import platform
+import sys
+import threading
+import time
+from typing import Any
+
+_ENV_ENABLED = "MAA_NEURAL_PROFILE"
+_ENV_DIR = "MAA_NEURAL_PROFILE_DIR"
+_ENV_PY_SAMPLE = "MAA_NEURAL_PROFILE_PY_SAMPLE"
+_ENV_PY_SAMPLE_HZ = "MAA_NEURAL_PROFILE_PY_SAMPLE_HZ"
+
+_TRUTHY = {"1", "true", "yes", "on"}
+
+# Track (tid) assignments for clean Perfetto / Chrome Trace visualization.
+_TRACKS = {
+    "tasker": (1, "01 MAA Tasker Lifecycle"),
+    "pipeline_node": (2, "02 MAA C++ Pipeline Nodes"),
+    "next_list": (3, "03 MAA C++ Wait/Poll (NextList)"),
+    "maa_reco": (4, "04 MAA C++ Recognition (OCR/TM)"),
+    "maa_action": (5, "05 MAA C++ Action (Click/Delay/Freeze)"),
+    "py_callback": (6, "06 Python Agent Callbacks"),
+    "py_ipc": (7, "07 Python -> MAA IPC Calls"),
+    "py_nn": (8, "08 Python Neural Inference (NumPy)"),
+    "py_logic": (9, "09 Python Logic / Bag / UI Flow"),
+    "py_io": (10, "10 Python SQLite / Disk I/O"),
+}
+
+
+def is_profiling_enabled() -> bool:
+    return os.getenv(_ENV_ENABLED, "").strip().lower() in _TRUTHY
+
+
+class _PythonStackSampler:
+    """Lightweight fallback sampler using sys._current_frames() for Python stacks."""
+
+    def __init__(self, hz: float = 100.0):
+        self._interval = 1.0 / max(10.0, min(hz, 500.0))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._stacks: Counter[str] = Counter()
+        self._sample_count = 0
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="neural-profile-py-sampler",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+
+    def _run(self) -> None:
+        self_ident = threading.get_ident()
+        while not self._stop.wait(self._interval):
+            frames = sys._current_frames()
+            captured = []
+            for tid, frame in frames.items():
+                if tid == self_ident:
+                    continue
+                parts = []
+                cur = frame
+                depth = 0
+                while cur is not None and depth < 64:
+                    code = cur.f_code
+                    filename = code.co_filename
+                    marker = "climb_tower_neural"
+                    idx = filename.find(marker)
+                    if idx != -1:
+                        filename = filename[idx:]
+                    else:
+                        filename = Path(filename).name
+                    parts.append(f"{code.co_name} ({filename}:{cur.f_lineno})")
+                    cur = cur.f_back
+                    depth += 1
+                if parts:
+                    parts.reverse()
+                    captured.append(";".join(parts))
+            if captured:
+                with self._lock:
+                    for stack in captured:
+                        self._stacks[stack] += 1
+                    self._sample_count += 1
+
+    def snapshot(self) -> tuple[int, list[tuple[str, int]]]:
+        with self._lock:
+            return self._sample_count, self._stacks.most_common(200)
+
+
+class NeuralProfiler:
+    """Thread-safe span/event recorder and Chrome Trace exporter."""
+
+    def __init__(self, output_dir: Path):
+        self.output_dir = output_dir
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._origin_ns = time.perf_counter_ns()
+        self._wall_start = datetime.now().astimezone().isoformat()
+        self._pid = os.getpid()
+        self._events_path = self.output_dir / "events.jsonl"
+        self._events_fp = self._events_path.open("a", encoding="utf-8")
+        self._events: list[dict[str, Any]] = []
+        self._open_spans: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = defaultdict(list)
+        self._installed_hooks: set[str] = set()
+        self._finalized = False
+
+        py_sample_enabled = os.getenv(_ENV_PY_SAMPLE, "1").strip().lower() in _TRUTHY
+        hz = float(os.getenv(_ENV_PY_SAMPLE_HZ, "100") or "100")
+        self._sampler: _PythonStackSampler | None = _PythonStackSampler(hz=hz) if py_sample_enabled else None
+        if self._sampler is not None:
+            self._sampler.start()
+
+        self._write_meta()
+        atexit.register(self.finalize, reason="process_exit")
+
+    def _now_us(self) -> float:
+        return (time.perf_counter_ns() - self._origin_ns) / 1000.0
+
+    def _write_meta(self) -> None:
+        meta = {
+            "pid": self._pid,
+            "wall_start": self._wall_start,
+            "python_version": sys.version,
+            "platform": platform.platform(),
+            "machine": platform.machine(),
+            "cpu_count": os.cpu_count(),
+            "argv": sys.argv,
+            "output_dir": str(self.output_dir),
+        }
+        (self.output_dir / "session_meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    def record_span(
+        self,
+        *,
+        track: str,
+        category: str,
+        name: str,
+        start_us: float,
+        dur_us: float,
+        args: dict[str, Any] | None = None,
+    ) -> None:
+        tid = _TRACKS.get(track, (99, track))[0]
+        event = {
+            "ph": "X",
+            "pid": self._pid,
+            "tid": tid,
+            "track": track,
+            "cat": category,
+            "name": name,
+            "ts": round(start_us, 2),
+            "dur": round(max(0.0, dur_us), 2),
+            "py_tid": threading.get_ident(),
+            "args": args or {},
+        }
+        with self._lock:
+            self._events.append(event)
+            self._events_fp.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+    def record_instant(
+        self,
+        *,
+        track: str,
+        category: str,
+        name: str,
+        args: dict[str, Any] | None = None,
+    ) -> None:
+        tid = _TRACKS.get(track, (99, track))[0]
+        event = {
+            "ph": "i",
+            "s": "p",
+            "pid": self._pid,
+            "tid": tid,
+            "track": track,
+            "cat": category,
+            "name": name,
+            "ts": round(self._now_us(), 2),
+            "py_tid": threading.get_ident(),
+            "args": args or {},
+        }
+        with self._lock:
+            self._events.append(event)
+            self._events_fp.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+    def on_maa_notification(self, source: str, msg: str, details: dict[str, Any]) -> None:
+        """Convert MaaFramework Starting/Succeeded/Failed notifications into spans."""
+        now_us = self._now_us()
+        if "." not in msg:
+            return
+        prefix, _, phase = msg.rpartition(".")
+        node_name = (
+            details.get("name")
+            or (details.get("node_details") or {}).get("name")
+            or details.get("entry")
+            or prefix
+        )
+
+        track_map = {
+            "Tasker.Task": ("tasker", "maa_tasker"),
+            "Node.PipelineNode": ("pipeline_node", "maa_pipeline"),
+            "Node.NextList": ("next_list", "wait_game"),
+            "Node.Recognition": ("maa_reco", "maa_cpp_reco"),
+            "Node.RecognitionNode": ("maa_reco", "maa_cpp_reco"),
+            "Node.Action": ("maa_action", "maa_cpp_action"),
+            "Node.ActionNode": ("maa_action", "maa_cpp_action"),
+            "Node.WaitFreezes": ("maa_action", "wait_game"),
+        }
+        track, category = track_map.get(prefix, ("pipeline_node", f"maa_{source}"))
+        simple_key = (track, f"{prefix}:{node_name}")
+
+        if phase == "Starting":
+            meta = {
+                "msg": msg,
+                "node": node_name,
+            }
+            if "next_list" in details and isinstance(details["next_list"], list):
+                meta["next_count"] = len(details["next_list"])
+            with self._lock:
+                self._open_spans[simple_key].append((now_us, meta))
+            return
+
+        if phase in ("Succeeded", "Failed", "Completed"):
+            start_us = None
+            meta = {}
+            with self._lock:
+                stack = self._open_spans.get(simple_key)
+                if stack:
+                    start_us, meta = stack.pop()
+            if start_us is None:
+                self.record_instant(
+                    track=track,
+                    category=category,
+                    name=f"{prefix}:{node_name}",
+                    args={"status": phase, "source": source},
+                )
+                return
+
+            meta["status"] = phase
+            if "reco_details" in details and isinstance(details["reco_details"], dict):
+                rd = details["reco_details"]
+                meta["algorithm"] = rd.get("algorithm")
+                meta["hit"] = rd.get("hit")
+            if "action_details" in details and isinstance(details["action_details"], dict):
+                ad = details["action_details"]
+                meta["action"] = ad.get("action")
+                meta["success"] = ad.get("success")
+            if "reason" in details:
+                meta["reason"] = details["reason"]
+
+            final_cat = category
+            if prefix in ("Node.NextList", "Node.WaitFreezes"):
+                final_cat = "wait_game"
+            elif prefix.startswith("Node.Recognition") and phase == "Failed":
+                final_cat = "maa_cpp_reco_miss"
+
+            self.record_span(
+                track=track,
+                category=final_cat,
+                name=f"{node_name}",
+                start_us=start_us,
+                dur_us=now_us - start_us,
+                args=meta,
+            )
+
+    def wrap_callable(
+        self,
+        fn,
+        *,
+        track: str,
+        category: str,
+        name: str | None = None,
+        arg_extractor=None,
+    ):
+        label = name or getattr(fn, "__qualname__", getattr(fn, "__name__", "callable"))
+
+        @functools.wraps(fn)
+        def wrapped(*args, **kwargs):
+            start_us = self._now_us()
+            extra: dict[str, Any] = {}
+            err_name = None
+            try:
+                result = fn(*args, **kwargs)
+                if arg_extractor is not None:
+                    try:
+                        extra = arg_extractor(args, kwargs, result) or {}
+                    except Exception:
+                        extra = {}
+                return result
+            except Exception as exc:
+                err_name = type(exc).__name__
+                raise
+            finally:
+                dur_us = self._now_us() - start_us
+                if err_name:
+                    extra["error"] = err_name
+                self.record_span(
+                    track=track,
+                    category=category,
+                    name=label,
+                    start_us=start_us,
+                    dur_us=dur_us,
+                    args=extra,
+                )
+
+        return wrapped
+
+    def flush(self) -> None:
+        with self._lock:
+            self._events_fp.flush()
+
+    def export_artifacts(self, reason: str = "task_end") -> None:
+        """Write timeline.json, python_stacks.folded.txt, and summary files."""
+        with self._lock:
+            self._events_fp.flush()
+            events_copy = list(self._events)
+
+        trace_events: list[dict[str, Any]] = [
+            {
+                "ph": "M",
+                "pid": self._pid,
+                "tid": 0,
+                "name": "process_name",
+                "args": {"name": f"MaaStellaSora Agent (PID {self._pid})"},
+            }
+        ]
+        for _, (tid, label) in sorted(_TRACKS.items(), key=lambda kv: kv[1][0]):
+            trace_events.append(
+                {
+                    "ph": "M",
+                    "pid": self._pid,
+                    "tid": tid,
+                    "name": "thread_name",
+                    "args": {"name": label},
+                }
+            )
+            trace_events.append(
+                {
+                    "ph": "M",
+                    "pid": self._pid,
+                    "tid": tid,
+                    "name": "thread_sort_index",
+                    "args": {"sort_index": tid},
+                }
+            )
+
+        for ev in events_copy:
+            item = {
+                "ph": ev["ph"],
+                "pid": ev["pid"],
+                "tid": ev["tid"],
+                "cat": ev["cat"],
+                "name": ev["name"],
+                "ts": ev["ts"],
+                "args": ev.get("args", {}),
+            }
+            if ev["ph"] == "X":
+                item["dur"] = ev["dur"]
+            elif "s" in ev:
+                item["s"] = ev["s"]
+            trace_events.append(item)
+
+        (self.output_dir / "timeline.json").write_text(
+            json.dumps({"traceEvents": trace_events, "displayTimeUnit": "ms"}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        py_samples = 0
+        top_stacks: list[tuple[str, int]] = []
+        if self._sampler is not None:
+            py_samples, top_stacks = self._sampler.snapshot()
+            folded_lines = [f"{stack} {count}" for stack, count in top_stacks]
+            (self.output_dir / "python_stacks.folded.txt").write_text(
+                "\n".join(folded_lines) + ("\n" if folded_lines else ""),
+                encoding="utf-8",
+            )
+
+        summary = _build_summary(events_copy, py_samples=py_samples, top_stacks=top_stacks, reason=reason)
+        (self.output_dir / "profile_summary.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        (self.output_dir / "profile_summary.md").write_text(
+            _render_summary_markdown(summary),
+            encoding="utf-8",
+        )
+
+    def finalize(self, reason: str = "process_exit") -> None:
+        if self._finalized:
+            return
+        self._finalized = True
+        if self._sampler is not None:
+            self._sampler.stop()
+        try:
+            self.export_artifacts(reason=reason)
+        finally:
+            with self._lock:
+                if not self._events_fp.closed:
+                    self._events_fp.flush()
+                    self._events_fp.close()
+
+
+def _merge_intervals(intervals: list[tuple[float, float]]) -> float:
+    """Return total covered duration (us) of potentially overlapping intervals."""
+    if not intervals:
+        return 0.0
+    ordered = sorted(intervals)
+    cur_start, cur_end = ordered[0]
+    total = 0.0
+    for start, end in ordered[1:]:
+        if start <= cur_end:
+            if end > cur_end:
+                cur_end = end
+        else:
+            total += cur_end - cur_start
+            cur_start, cur_end = start, end
+    total += cur_end - cur_start
+    return total
+
+
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(round((pct / 100.0) * (len(ordered) - 1)))))
+    return ordered[idx]
+
+
+def _aggregate_spans(events: list[dict[str, Any]], *, track: str | None = None, cat_prefix: str | None = None) -> list[dict[str, Any]]:
+    grouped: dict[str, list[float]] = defaultdict(list)
+    hits: Counter[str] = Counter()
+    misses: Counter[str] = Counter()
+    for ev in events:
+        if ev.get("ph") != "X":
+            continue
+        if track is not None and ev.get("track") != track:
+            continue
+        if cat_prefix is not None and not str(ev.get("cat", "")).startswith(cat_prefix):
+            continue
+        name = ev["name"]
+        grouped[name].append(ev["dur"] / 1000.0)
+        args = ev.get("args") or {}
+        if "hit" in args:
+            if args["hit"]:
+                hits[name] += 1
+            else:
+                misses[name] += 1
+        elif args.get("status") == "Succeeded":
+            hits[name] += 1
+        elif args.get("status") == "Failed":
+            misses[name] += 1
+
+    rows = []
+    for name, durs in grouped.items():
+        total = sum(durs)
+        count = len(durs)
+        row = {
+            "name": name,
+            "count": count,
+            "total_ms": round(total, 2),
+            "avg_ms": round(total / count, 2),
+            "p95_ms": round(_percentile(durs, 95), 2),
+            "max_ms": round(max(durs), 2),
+        }
+        if hits[name] or misses[name]:
+            row["hits"] = hits[name]
+            row["misses"] = misses[name]
+        rows.append(row)
+    rows.sort(key=lambda r: r["total_ms"], reverse=True)
+    return rows
+
+
+def _build_summary(
+    events: list[dict[str, Any]],
+    *,
+    py_samples: int = 0,
+    top_stacks: list[tuple[str, int]] | None = None,
+    reason: str = "task_end",
+) -> dict[str, Any]:
+    spans = [e for e in events if e.get("ph") == "X"]
+    if not spans:
+        return {
+            "reason": reason,
+            "wall_ms": 0.0,
+            "event_count": len(events),
+            "breakdown_ms": {},
+            "top_ipc": [],
+            "top_maa_reco": [],
+            "top_maa_action": [],
+            "top_next_list": [],
+            "top_py_callbacks": [],
+            "top_py_nn": [],
+            "py_sample_count": py_samples,
+            "top_py_stacks": [],
+        }
+
+    min_ts = min(e["ts"] for e in spans)
+    max_ts = max(e["ts"] + e["dur"] for e in spans)
+    wall_us = max(1.0, max_ts - min_ts)
+
+    by_bucket: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for e in spans:
+        start, end = e["ts"], e["ts"] + e["dur"]
+        track = e.get("track", "")
+        cat = e.get("cat", "")
+        if track == "py_nn":
+            by_bucket["python_nn"].append((start, end))
+        elif track == "py_io":
+            by_bucket["python_io"].append((start, end))
+        elif track == "py_ipc":
+            by_bucket["python_to_maa_ipc"].append((start, end))
+        elif track == "py_callback" or track == "py_logic":
+            by_bucket["python_callbacks_total"].append((start, end))
+        elif track == "maa_reco":
+            by_bucket["maa_cpp_reco"].append((start, end))
+        elif track == "maa_action":
+            by_bucket["maa_cpp_action"].append((start, end))
+        elif track == "next_list" or cat == "wait_game":
+            by_bucket["wait_game_next_list"].append((start, end))
+
+    breakdown = {}
+    for key, ivs in by_bucket.items():
+        ms = _merge_intervals(ivs) / 1000.0
+        breakdown[key] = {
+            "wall_covered_ms": round(ms, 2),
+            "pct_of_run": round(100.0 * ms / (wall_us / 1000.0), 2),
+        }
+
+    cb_ms = breakdown.get("python_callbacks_total", {}).get("wall_covered_ms", 0.0)
+    ipc_ms = breakdown.get("python_to_maa_ipc", {}).get("wall_covered_ms", 0.0)
+    py_self_ms = max(0.0, cb_ms - ipc_ms)
+    breakdown["python_self_estimated"] = {
+        "wall_covered_ms": round(py_self_ms, 2),
+        "pct_of_run": round(100.0 * py_self_ms / (wall_us / 1000.0), 2),
+    }
+
+    return {
+        "reason": reason,
+        "wall_ms": round(wall_us / 1000.0, 2),
+        "event_count": len(events),
+        "span_count": len(spans),
+        "breakdown_ms": breakdown,
+        "top_ipc": _aggregate_spans(spans, track="py_ipc")[:25],
+        "top_maa_reco": _aggregate_spans(spans, track="maa_reco")[:25],
+        "top_maa_action": _aggregate_spans(spans, track="maa_action")[:25],
+        "top_next_list": _aggregate_spans(spans, track="next_list")[:25],
+        "top_py_callbacks": _aggregate_spans(spans, track="py_callback")[:25],
+        "top_py_nn": _aggregate_spans(spans, track="py_nn")[:15],
+        "top_py_logic": _aggregate_spans(spans, track="py_logic")[:20],
+        "top_py_io": _aggregate_spans(spans, track="py_io")[:15],
+        "py_sample_count": py_samples,
+        "top_py_stacks": [
+            {"stack": s, "samples": c, "pct": round(100.0 * c / max(1, py_samples), 2)}
+            for s, c in (top_stacks or [])[:25]
+        ],
+    }
+
+
+def _render_table(rows: list[dict[str, Any]], *, show_hits: bool = False) -> str:
+    if not rows:
+        return "_No spans recorded._\n"
+    if show_hits:
+        lines = ["| Name | Count | Total (ms) | Avg (ms) | P95 (ms) | Max (ms) | Hits / Misses |",
+                 "|---|---:|---:|---:|---:|---:|---:|"]
+        for r in rows:
+            hm = f"{r.get('hits', 0)} / {r.get('misses', 0)}" if ("hits" in r or "misses" in r) else "-"
+            lines.append(
+                f"| `{r['name']}` | {r['count']} | {r['total_ms']} | {r['avg_ms']} | {r['p95_ms']} | {r['max_ms']} | {hm} |"
+            )
+    else:
+        lines = ["| Name | Count | Total (ms) | Avg (ms) | P95 (ms) | Max (ms) |",
+                 "|---|---:|---:|---:|---:|---:|"]
+        for r in rows:
+            lines.append(
+                f"| `{r['name']}` | {r['count']} | {r['total_ms']} | {r['avg_ms']} | {r['p95_ms']} | {r['max_ms']} |"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def _render_summary_markdown(summary: dict[str, Any]) -> str:
+    lines = [
+        "# MaaStellaSora Neural Tower Profile Summary",
+        "",
+        f"- **Trigger**: `{summary.get('reason')}`",
+        f"- **Total Wall Time**: `{summary.get('wall_ms', 0.0)} ms` ({summary.get('wall_ms', 0.0) / 1000.0:.2f} s)",
+        f"- **Recorded Events / Spans**: `{summary.get('event_count', 0)}` / `{summary.get('span_count', 0)}`",
+        "",
+        "## Critical Path & Category Coverage (Merged Wall Intervals)",
+        "",
+        "| Category | Covered Wall Time (ms) | % of Run |",
+        "|---|---:|---:|",
+    ]
+    for cat, stats in summary.get("breakdown_ms", {}).items():
+        lines.append(f"| `{cat}` | {stats['wall_covered_ms']} | {stats['pct_of_run']}% |")
+
+    sections = [
+        ("Top Python -> MAA IPC Calls (`run_recognition` / `run_task`)", summary.get("top_ipc", []), True),
+        ("Top MAA C++ Recognitions (`Node.Recognition`)", summary.get("top_maa_reco", []), True),
+        ("Top MAA C++ Actions (`Node.Action`: Click/Delay/WaitFreezes)", summary.get("top_maa_action", []), True),
+        ("Top MAA C++ NextList Wait/Poll (`Node.NextList`)", summary.get("top_next_list", []), True),
+        ("Top Python Agent Callbacks", summary.get("top_py_callbacks", []), False),
+        ("Top Python Neural Inference (NumPy)", summary.get("top_py_nn", []), False),
+        ("Top Python Logic / Bag / UI Flow", summary.get("top_py_logic", []), False),
+        ("Top Python SQLite / Disk I/O", summary.get("top_py_io", []), False),
+    ]
+    for title, rows, show_hits in sections:
+        lines.extend(["", f"## {title}", "", _render_table(rows, show_hits=show_hits)])
+
+    if summary.get("top_py_stacks"):
+        lines.extend([
+            "",
+            f"## Top In-Process Python Sampled Stacks (total samples: {summary.get('py_sample_count', 0)})",
+            "",
+            "| % | Samples | Stack |",
+            "|---:|---:|---|",
+        ])
+        for item in summary["top_py_stacks"]:
+            lines.append(f"| {item['pct']}% | {item['samples']} | `{item['stack']}` |")
+
+    return "\n".join(lines) + "\n"
+
+
+_active_profiler: NeuralProfiler | None = None
+
+
+def get_profiler(app_dir: Path | None = None) -> NeuralProfiler | None:
+    global _active_profiler
+    if not is_profiling_enabled():
+        return None
+    if _active_profiler is not None:
+        return _active_profiler
+    override_dir = os.getenv(_ENV_DIR, "").strip()
+    if override_dir:
+        out_dir = Path(override_dir)
+    else:
+        base = Path(app_dir).resolve() if app_dir is not None else Path(__file__).resolve().parents[3]
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_dir = base / "debug" / "neural_profile" / f"run_{stamp}_pid{os.getpid()}"
+    _active_profiler = NeuralProfiler(out_dir)
+    return _active_profiler
+
+
+def install_agent_sinks(agent_server_cls, task_entry: str) -> NeuralProfiler | None:
+    """Register TaskerEventSink and ContextEventSink for MaaFramework C++ timing."""
+    profiler = get_profiler()
+    if profiler is None or "sinks" in profiler._installed_hooks:
+        return profiler
+
+    from maa.context import ContextEventSink
+    from maa.tasker import TaskerEventSink
+
+    class _ProfileTaskSink(TaskerEventSink):
+        def on_raw_notification(self, tasker, msg, details):
+            profiler.on_maa_notification("tasker", msg, details or {})
+            if msg in ("Tasker.Task.Succeeded", "Tasker.Task.Failed"):
+                if not details or not details.get("entry") or details.get("entry") == task_entry:
+                    profiler.export_artifacts(reason=msg)
+
+    class _ProfileContextSink(ContextEventSink):
+        def on_raw_notification(self, context, msg, details):
+            profiler.on_maa_notification("context", msg, details or {})
+
+    profiler._task_sink = _ProfileTaskSink()
+    profiler._context_sink = _ProfileContextSink()
+    agent_server_cls.add_tasker_sink(profiler._task_sink)
+    agent_server_cls.add_context_sink(profiler._context_sink)
+    profiler._installed_hooks.add("sinks")
+    _install_context_ipc_hooks(profiler)
+    _install_ui_flow_hooks(profiler)
+    return profiler
+
+
+def _install_context_ipc_hooks(profiler: NeuralProfiler) -> None:
+    if "context_ipc" in profiler._installed_hooks:
+        return
+    try:
+        from maa.context import Context
+    except Exception:
+        return
+
+    orig_reco = Context.run_recognition
+
+    @functools.wraps(orig_reco)
+    def profiled_run_recognition(self, entry, *args, **kwargs):
+        start_us = profiler._now_us()
+        result = orig_reco(self, entry, *args, **kwargs)
+        dur_us = profiler._now_us() - start_us
+        hit = getattr(result, "hit", None) if result is not None else None
+        algo = getattr(result, "algorithm", None) if result is not None else None
+        profiler.record_span(
+            track="py_ipc",
+            category="maa_ipc_reco",
+            name=f"run_recognition:{entry}",
+            start_us=start_us,
+            dur_us=dur_us,
+            args={"entry": str(entry), "hit": hit, "algorithm": str(algo) if algo else None},
+        )
+        return result
+
+    orig_task = Context.run_task
+
+    @functools.wraps(orig_task)
+    def profiled_run_task(self, entry, *args, **kwargs):
+        start_us = profiler._now_us()
+        result = orig_task(self, entry, *args, **kwargs)
+        dur_us = profiler._now_us() - start_us
+        profiler.record_span(
+            track="py_ipc",
+            category="maa_ipc_task",
+            name=f"run_task:{entry}",
+            start_us=start_us,
+            dur_us=dur_us,
+            args={"entry": str(entry)},
+        )
+        return result
+
+    orig_get_node = Context.get_node_data
+
+    @functools.wraps(orig_get_node)
+    def profiled_get_node_data(self, name, *args, **kwargs):
+        start_us = profiler._now_us()
+        result = orig_get_node(self, name, *args, **kwargs)
+        dur_us = profiler._now_us() - start_us
+        profiler.record_span(
+            track="py_ipc",
+            category="maa_ipc_meta",
+            name=f"get_node_data:{name}",
+            start_us=start_us,
+            dur_us=dur_us,
+            args={"node": str(name)},
+        )
+        return result
+
+    Context.run_recognition = profiled_run_recognition
+    Context.run_task = profiled_run_task
+    Context.get_node_data = profiled_get_node_data
+    profiler._installed_hooks.add("context_ipc")
+
+
+def _install_ui_flow_hooks(profiler: NeuralProfiler) -> None:
+    if "ui_flow" in profiler._installed_hooks:
+        return
+    try:
+        from . import ui_flow
+    except Exception:
+        return
+
+    ui_flow.capture = profiler.wrap_callable(
+        ui_flow.capture, track="py_logic", category="wait_game", name="ui_flow.capture"
+    )
+    ui_flow.observe_frame = profiler.wrap_callable(
+        ui_flow.observe_frame,
+        track="py_logic",
+        category="wait_game",
+        name="ui_flow.observe_frame",
+        arg_extractor=lambda args, kwargs, _: {"entry": str(args[1]) if len(args) > 1 else ""},
+    )
+    ui_flow.read_until = profiler.wrap_callable(
+        ui_flow.read_until,
+        track="py_logic",
+        category="wait_game",
+        name="ui_flow.read_until",
+        arg_extractor=lambda args, kwargs, _: {"anchor": str(kwargs.get("anchor", ""))},
+    )
+    profiler._installed_hooks.add("ui_flow")
+
+
+def instrument_runtime(runtime, callbacks: dict[str, Any]) -> None:
+    """Instrument neural callbacks, model inference, bag scan, and research store."""
+    profiler = get_profiler(getattr(runtime, "app_dir", None))
+    if profiler is None or "runtime" in profiler._installed_hooks:
+        return
+
+    for cb_name, cb in callbacks.items():
+        if hasattr(cb, "run"):
+            cb.run = profiler.wrap_callable(
+                cb.run, track="py_callback", category="py_action", name=f"action:{cb_name}"
+            )
+        if hasattr(cb, "analyze"):
+            cb.analyze = profiler.wrap_callable(
+                cb.analyze, track="py_callback", category="py_reco", name=f"reco:{cb_name}"
+            )
+
+    try:
+        from .value_model import ValueModel
+        from .joint._actor import Actor
+        from .joint.runtime import JointRuntime
+
+        ValueModel.decide = profiler.wrap_callable(
+            ValueModel.decide,
+            track="py_nn",
+            category="python_nn",
+            name="ValueModel.decide",
+            arg_extractor=lambda args, kwargs, res: {
+                "routes": (res.evaluation or {}).get("evaluation_route_count") if res is not None else None,
+                "eval_ms": (res.evaluation or {}).get("evaluation_elapsed_ms") if res is not None else None,
+            },
+        )
+        Actor.read = profiler.wrap_callable(
+            Actor.read, track="py_nn", category="python_nn", name="Actor.read"
+        )
+        JointRuntime.prepare_scoring = profiler.wrap_callable(
+            JointRuntime.prepare_scoring,
+            track="py_nn",
+            category="python_nn",
+            name="JointRuntime.prepare_scoring",
+        )
+    except Exception:
+        pass
+
+    try:
+        from .bag_setup import FirstOfferBag
+        from .research_store import ResearchStore
+
+        FirstOfferBag.visit = profiler.wrap_callable(
+            FirstOfferBag.visit, track="py_logic", category="python_logic", name="FirstOfferBag.visit"
+        )
+        ResearchStore.close_run = profiler.wrap_callable(
+            ResearchStore.close_run, track="py_io", category="python_io", name="ResearchStore.close_run"
+        )
+        ResearchStore.finalize_run = profiler.wrap_callable(
+            ResearchStore.finalize_run, track="py_io", category="python_io", name="ResearchStore.finalize_run"
+        )
+    except Exception:
+        pass
+
+    profiler._installed_hooks.add("runtime")
