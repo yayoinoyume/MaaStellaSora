@@ -59,3 +59,34 @@ powershell -ExecutionPolicy Bypass -File tools\profile_neural_tower\check_window
 ## 四、如何反馈结果
 
 实机测试完成后，把会话目录里的 **`feedback_report.md`** 直接发给我（或上传 **`feedback_package.zip`**）；如果你用 `timeline_viewer.html` 框选了某个明显卡顿的阶段或用 WPA 看到了 Host 端 C++ 热点，也可以把截图或数值一并发来。
+
+---
+
+## 五、离线重放：不重新录制也能剖析
+
+日常测试留下的日志已足够定位瓶颈，无需开启埋点：
+
+```powershell
+python tools\profile_neural_tower\offline_replay.py --debug-dir "<MaaStellaSora 安装目录>\debug"
+```
+
+数据来源与口径：
+
+| 来源 | 内容 |
+|---|---|
+| `debug/vision/` | 每次 `run_recognition` 一行，文件名含毫秒时间戳与节点名 |
+| `debug/maafw*.log` | `Controller.Action.Starting` 即一次截图帧 |
+| `debug/agent/*.log` | `开始新一局` 作为局边界 |
+
+输出 `debug/neural_profile/offline_<时间戳>/`：
+
+| 文件 | 用途 |
+|---|---|
+| `offline_report.md` | 识别占用比例、按类别/批次/节点排行、最慢批次 |
+| `offline_timeline.json` | Chrome Trace，可拖入 [Perfetto UI](https://ui.perfetto.dev/) |
+
+判定口径：同一批次内，`run_recognition` 到下一次调用的间隔全部算给前一次调用，
+这是关键路径的上界（Agent 必然在等 MAA 返回）；批次之间的空档归入等游戏。
+优化目标是压低识别占用比例，而不是压缩等游戏时间。
+
+实测结论与后续路线见 [神经网络爬塔性能剖析](../../docs/zh_cn/perf/神经网络爬塔性能剖析.md)。
