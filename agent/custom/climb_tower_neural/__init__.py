@@ -60,6 +60,8 @@ def _register_lazy_callbacks():
     AgentServer.custom_action(PIPELINE_ACTION)(PipelineAction)
     _task_sink = TowerTaskSink()
     AgentServer.add_tasker_sink(_task_sink)
+    from . import hybrid_ocr
+    hybrid_ocr.install_context_hook()
 
 
 def _load_supported_runtime():
@@ -83,6 +85,8 @@ def _load_supported_runtime():
         _runtime_callbacks[binding["name"]] = getattr(agent_callbacks, binding["handler"])(_runtime)
     AgentServer.add_context_sink(TowerContextSink(_runtime.collector))
     _task_sink.runtime = _runtime
+    from . import hybrid_ocr
+    hybrid_ocr.activate(_runtime.app_dir, _runtime.logger)
     _runtime.logger.debug("[神经网络] 独立 Agent 节点已注册；每次任务读取一次游戏当前预设。")
     return _runtime
 

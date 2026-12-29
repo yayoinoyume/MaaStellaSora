@@ -40,11 +40,21 @@ class TowerTaskSink(TaskerEventSink):
 
     def on_raw_notification(self, tasker, msg, details):
         if msg == "Tasker.Task.Starting":
+            from . import hybrid_ocr
             if self.runtime is not None:
                 self.runtime.collector.revoke_upload()
                 self.runtime.finish_task("next_task_started")
-            self.task_id = details["task_id"] if details.get("entry") == TASK_ENTRY else None
+            hybrid_ocr.reset_cache()
+            is_neural = details.get("entry") == TASK_ENTRY
+            self.task_id = details["task_id"] if is_neural else None
+            if not is_neural:
+                hybrid_ocr.deactivate()
+            elif self.runtime is not None:
+                hybrid_ocr.activate(self.runtime.app_dir, self.runtime.logger)
             return
+        if msg in ("Tasker.Task.Succeeded", "Tasker.Task.Failed"):
+            from . import hybrid_ocr
+            hybrid_ocr.reset_cache()
         if (msg not in ("Tasker.Task.Succeeded", "Tasker.Task.Failed") or self.task_id is None
                 or details.get("task_id") != self.task_id):
             return

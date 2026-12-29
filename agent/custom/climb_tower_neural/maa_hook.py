@@ -110,6 +110,9 @@ class ValueModelRuntime:
         context.tasker.post_stop()
 
     def begin_task(self, context):
+        from . import hybrid_ocr
+        hybrid_ocr.reset_cache()
+        hybrid_ocr.activate(self.app_dir, self.logger)
         self.task_open = True
         self.confirmed_preset = None
         self.reset_run()
@@ -206,6 +209,9 @@ class ValueModelRuntime:
         """Keep only the loaded model and the recorder service between tasks."""
         if not self.task_open:
             return
+        from . import hybrid_ocr
+        hybrid_ocr.log_summary(reset=True)
+        hybrid_ocr.deactivate()
         self.notes.finish(reason, final=True)
         self.collector.end_task(reason, task_status=task_status)
         self.task_open = False
