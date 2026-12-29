@@ -52,7 +52,7 @@ if ($InstallDir -and (Test-Path -LiteralPath $InstallDir)) {
     $armDir = Join-Path $InstallDir "debug\neural_profile"
     New-Item -ItemType Directory -Force -Path $armDir | Out-Null
     $armPath = Join-Path $armDir ".arm"
-    Set-Content -LiteralPath $armPath -Value $sessionDir -Encoding UTF8 -NoNewline
+    [System.IO.File]::WriteAllText($armPath, $sessionDir, (New-Object System.Text.UTF8Encoding($false)))
     Write-Host "[ARM] Profiler marker written: $armPath" -ForegroundColor Green
 } else {
     Write-Host "[WARN] InstallDir unknown; falling back to inherited environment variables only." -ForegroundColor Yellow

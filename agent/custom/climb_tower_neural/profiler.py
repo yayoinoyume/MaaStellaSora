@@ -72,7 +72,7 @@ def _armed_session_dir() -> str:
     """Read the one-shot arm file so profiling works without inherited env vars."""
     path = Path(__file__).resolve().parents[3] / "debug" / "neural_profile" / _ARM_FILE
     try:
-        return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+        return path.read_text(encoding="utf-8-sig").strip() if path.is_file() else ""
     except OSError:
         return ""
 
@@ -1038,7 +1038,11 @@ def get_profiler(app_dir: Path | None = None) -> NeuralProfiler | None:
         base = Path(app_dir).resolve() if app_dir is not None else Path(__file__).resolve().parents[3]
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         out_dir = base / "debug" / "neural_profile" / f"run_{stamp}_pid{os.getpid()}"
-    _active_profiler = NeuralProfiler(out_dir)
+    try:
+        _active_profiler = NeuralProfiler(out_dir)
+    except Exception:
+        print(f"[profiler] disabled: cannot initialize {out_dir}", file=sys.stderr)
+        return None
     return _active_profiler
 
 
