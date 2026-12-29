@@ -30,6 +30,8 @@ OCR_RULES = json.loads(data_path("note_ocr_rules.json").read_text(encoding="utf-
 INVENTORY_RULES = OCR_RULES["inventory"]
 INVENTORY_REGIONS = {key: tuple(value) for key, value in INVENTORY_RULES["regions"].items()}
 
+SETTLE_MARGIN = .2
+
 
 def text_rules(context, node):
     """Patterns the active region's resource gives for interpreting this node's text."""
@@ -102,18 +104,24 @@ def _overlaps(first, second):
     return area > OCR_RULES["icons"]["overlap_fraction"] * min(width * height, w * h)
 
 
-def find_icons(context, image, roi, scales=None, threshold=None, melodies=MELODIES):
+def find_icons(context, image, roi, scales=None, threshold=None, melodies=MELODIES,
+               settle_margin=SETTLE_MARGIN):
     """Use the official templates at explicit image scales, keeping all hits."""
     scales = OCR_RULES["icons"]["default_scales"] if scales is None else scales
     threshold = OCR_RULES["icons"]["default_threshold"] if threshold is None else threshold
+    settled_at = min(.95, threshold + settle_margin)
     found = []
+    settled = set()
     for scale in scales:
         if context.tasker.stopping:
+            break
+        pending = [melody for melody in melodies if melody not in settled]
+        if not pending:
             break
         scaled_roi = [round(value * scale) for value in roi]
         scaled = resize_cubic_for_roi(image, scaled_roi, scale=scale)
         left, top, width, height = scaled_roi
-        for melody in melodies:
+        for melody in pending:
             if context.tasker.stopping:
                 break
             detail = context.run_recognition(ICON_NODE, scaled, {
@@ -130,6 +138,8 @@ def find_icons(context, image, roi, scales=None, threshold=None, melodies=MELODI
                 x, y, w, h = hit["box"]
                 hit["box"] = [round(value / scale) for value in (left + x, top + y, w, h)]
                 found.append({"melody": melody, **hit})
+                if hit["score"] >= settled_at:
+                    settled.add(melody)
     unique = []
     for hit in sorted(found, key=lambda item: item["score"], reverse=True):
         if not any(_overlaps(hit["box"], item["box"]) for item in unique):
