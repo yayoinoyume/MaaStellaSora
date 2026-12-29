@@ -12,25 +12,32 @@ What it captures:
    ``get_node_data``, ``override_pipeline``).
 4. Key Python compute / I/O phases (``ValueModel.decide``, ``Actor.read``,
    ``JointRuntime.prepare_scoring``, ``FirstOfferBag.visit``, ``ResearchStore``).
-5. Optional lightweight in-process Python stack sampling (complementing external
+5. Synchronized hardware telemetry (System CPU %, Agent Process CPU %, RAM %,
+   Agent RSS MB, Disk Read/Write KB/s, and NVIDIA GPU % / VRAM MB when available)
+   emitted both to ``hardware_metrics.jsonl`` and as Chrome Trace counters.
+6. Optional lightweight in-process Python stack sampling (complementing external
    ``py-spy --native`` and Windows ETW/WPR sampling).
 
 Outputs are written under ``debug/neural_profile/<session>/`` (or
 ``MAA_NEURAL_PROFILE_DIR`` if set):
-- ``events.jsonl``: Crash-safe incremental event log.
-- ``timeline.json``: Chrome Trace / Perfetto UI compatible timeline.
+- ``events.jsonl``: Crash-safe incremental span/event log.
+- ``hardware_metrics.jsonl``: Synchronized hardware telemetry samples.
+- ``timeline.json``: Chrome Trace / Perfetto UI compatible timeline (with hardware counters).
 - ``profile_summary.json`` / ``profile_summary.md``: Critical-path breakdown.
 """
 from __future__ import annotations
 
 import atexit
 from collections import Counter, defaultdict
+import ctypes
 from datetime import datetime
 import functools
 import json
 import os
 from pathlib import Path
 import platform
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -40,6 +47,8 @@ _ENV_ENABLED = "MAA_NEURAL_PROFILE"
 _ENV_DIR = "MAA_NEURAL_PROFILE_DIR"
 _ENV_PY_SAMPLE = "MAA_NEURAL_PROFILE_PY_SAMPLE"
 _ENV_PY_SAMPLE_HZ = "MAA_NEURAL_PROFILE_PY_SAMPLE_HZ"
+_ENV_HW_SAMPLE = "MAA_NEURAL_PROFILE_HW_SAMPLE"
+_ENV_HW_INTERVAL_MS = "MAA_NEURAL_PROFILE_HW_INTERVAL_MS"
 
 _TRUTHY = {"1", "true", "yes", "on"}
 
@@ -60,6 +69,261 @@ _TRACKS = {
 
 def is_profiling_enabled() -> bool:
     return os.getenv(_ENV_ENABLED, "").strip().lower() in _TRUTHY
+
+
+class _WinHardwareProbe:
+    """Zero-dependency Windows hardware sampler using kernel32/psapi ctypes."""
+
+    class _FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+    class _MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_uint32),
+            ("dwMemoryLoad", ctypes.c_uint32),
+            ("ullTotalPhys", ctypes.c_uint64),
+            ("ullAvailPhys", ctypes.c_uint64),
+            ("ullTotalPageFile", ctypes.c_uint64),
+            ("ullAvailPageFile", ctypes.c_uint64),
+            ("ullTotalVirtual", ctypes.c_uint64),
+            ("ullAvailVirtual", ctypes.c_uint64),
+            ("ullAvailExtendedVirtual", ctypes.c_uint64),
+        ]
+
+    class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_uint32),
+            ("PageFaultCount", ctypes.c_uint32),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    def __init__(self) -> None:
+        self._k32 = ctypes.windll.kernel32
+        self._psapi = ctypes.windll.psapi
+        self._hproc = self._k32.GetCurrentProcess()
+        self._ncpu = max(1, os.cpu_count() or 1)
+        self._prev_sys: tuple[int, int, int] | None = None
+        self._prev_proc: tuple[int, float] | None = None
+        self._prev_io: tuple[int, int, float] | None = None
+
+    @staticmethod
+    def _ft_to_int(ft) -> int:
+        return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+
+    def sample(self) -> dict[str, float]:
+        now = time.perf_counter()
+        out: dict[str, float] = {}
+
+        idle, kernel, user = self._FILETIME(), self._FILETIME(), self._FILETIME()
+        if self._k32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            i_val, k_val, u_val = self._ft_to_int(idle), self._ft_to_int(kernel), self._ft_to_int(user)
+            if self._prev_sys is not None:
+                di = i_val - self._prev_sys[0]
+                dk = k_val - self._prev_sys[1]
+                du = u_val - self._prev_sys[2]
+                total = dk + du
+                if total > 0:
+                    out["cpu_total_pct"] = round(max(0.0, min(100.0, 100.0 * (total - di) / total)), 2)
+            self._prev_sys = (i_val, k_val, u_val)
+
+        c_ft, e_ft, pk_ft, pu_ft = self._FILETIME(), self._FILETIME(), self._FILETIME(), self._FILETIME()
+        if self._k32.GetProcessTimes(
+            self._hproc, ctypes.byref(c_ft), ctypes.byref(e_ft), ctypes.byref(pk_ft), ctypes.byref(pu_ft)
+        ):
+            proc_100ns = self._ft_to_int(pk_ft) + self._ft_to_int(pu_ft)
+            if self._prev_proc is not None:
+                dt = max(1e-6, now - self._prev_proc[1])
+                d_sec = (proc_100ns - self._prev_proc[0]) * 1e-7
+                out["cpu_proc_pct"] = round(max(0.0, min(100.0, 100.0 * d_sec / (dt * self._ncpu))), 2)
+            self._prev_proc = (proc_100ns, now)
+
+        mem = self._MEMORYSTATUSEX()
+        mem.dwLength = ctypes.sizeof(mem)
+        if self._k32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+            out["ram_total_pct"] = float(mem.dwMemoryLoad)
+
+        pmc = self._PROCESS_MEMORY_COUNTERS()
+        pmc.cb = ctypes.sizeof(pmc)
+        if self._psapi.GetProcessMemoryInfo(self._hproc, ctypes.byref(pmc), pmc.cb):
+            out["ram_proc_mb"] = round(pmc.WorkingSetSize / (1024.0 * 1024.0), 2)
+
+        ioc = self._IO_COUNTERS()
+        if self._k32.GetProcessIoCounters(self._hproc, ctypes.byref(ioc)):
+            r_bytes, w_bytes = int(ioc.ReadTransferCount), int(ioc.WriteTransferCount)
+            if self._prev_io is not None:
+                dt = max(1e-6, now - self._prev_io[2])
+                out["disk_read_kbps"] = round(max(0.0, (r_bytes - self._prev_io[0]) / 1024.0 / dt), 2)
+                out["disk_write_kbps"] = round(max(0.0, (w_bytes - self._prev_io[1]) / 1024.0 / dt), 2)
+            self._prev_io = (r_bytes, w_bytes, now)
+
+        return out
+
+
+class _PosixHardwareProbe:
+    """Zero-dependency Linux/POSIX hardware sampler via /proc."""
+
+    def __init__(self) -> None:
+        self._ncpu = max(1, os.cpu_count() or 1)
+        self._prev_sys: tuple[int, int] | None = None
+        self._prev_proc: tuple[float, float] | None = None
+        self._prev_io: tuple[int, int, float] | None = None
+
+    def sample(self) -> dict[str, float]:
+        now = time.perf_counter()
+        out: dict[str, float] = {}
+
+        try:
+            parts = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0].split()[1:]
+            vals = [int(x) for x in parts]
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            total = sum(vals)
+            if self._prev_sys is not None:
+                dt_tot = total - self._prev_sys[0]
+                dt_idle = idle - self._prev_sys[1]
+                if dt_tot > 0:
+                    out["cpu_total_pct"] = round(max(0.0, min(100.0, 100.0 * (dt_tot - dt_idle) / dt_tot)), 2)
+            self._prev_sys = (total, idle)
+        except OSError:
+            pass
+
+        proc_cpu = time.process_time()
+        if self._prev_proc is not None:
+            dt = max(1e-6, now - self._prev_proc[1])
+            out["cpu_proc_pct"] = round(max(0.0, min(100.0, 100.0 * (proc_cpu - self._prev_proc[0]) / (dt * self._ncpu))), 2)
+        self._prev_proc = (proc_cpu, now)
+
+        try:
+            meminfo = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    meminfo[k.strip()] = int(v.strip().split()[0])
+            tot = meminfo.get("MemTotal", 0)
+            avail = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+            if tot > 0:
+                out["ram_total_pct"] = round(100.0 * (tot - avail) / tot, 2)
+        except (OSError, ValueError):
+            pass
+
+        try:
+            for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+                if line.startswith("VmRSS:"):
+                    kb = int(line.split()[1])
+                    out["ram_proc_mb"] = round(kb / 1024.0, 2)
+                    break
+        except (OSError, ValueError):
+            pass
+
+        try:
+            r_bytes = w_bytes = 0
+            for line in Path("/proc/self/io").read_text(encoding="utf-8").splitlines():
+                if line.startswith("read_bytes:"):
+                    r_bytes = int(line.split()[1])
+                elif line.startswith("write_bytes:"):
+                    w_bytes = int(line.split()[1])
+            if self._prev_io is not None:
+                dt = max(1e-6, now - self._prev_io[2])
+                out["disk_read_kbps"] = round(max(0.0, (r_bytes - self._prev_io[0]) / 1024.0 / dt), 2)
+                out["disk_write_kbps"] = round(max(0.0, (w_bytes - self._prev_io[1]) / 1024.0 / dt), 2)
+            self._prev_io = (r_bytes, w_bytes, now)
+        except (OSError, ValueError):
+            pass
+
+        return out
+
+
+class _HardwareSampler:
+    """Background hardware telemetry sampler synchronized to profiler's perf_counter origin."""
+
+    def __init__(self, profiler: NeuralProfiler, interval_ms: float = 250.0):
+        self._profiler = profiler
+        self._interval = max(0.1, min(interval_ms / 1000.0, 5.0))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._probe = _WinHardwareProbe() if sys.platform == "win32" else _PosixHardwareProbe()
+        self._nvidia_smi = shutil.which("nvidia-smi")
+        self._last_gpu_poll = 0.0
+        self._cached_gpu: dict[str, float] = {}
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="neural-profile-hw-sampler", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+            self._thread = None
+
+    def _poll_gpu(self, now: float) -> dict[str, float]:
+        if not self._nvidia_smi or (now - self._last_gpu_poll) < 1.0:
+            return self._cached_gpu
+        self._last_gpu_poll = now
+        try:
+            kwargs: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "timeout": 0.6,
+                "check": False,
+            }
+            if sys.platform == "win32":
+                kwargs["creationflags"] = 0x08000000
+            res = subprocess.run(
+                [
+                    self._nvidia_smi,
+                    "--query-gpu=utilization.gpu,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                **kwargs,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
+                if len(parts) >= 3:
+                    self._cached_gpu = {
+                        "gpu_util_pct": float(parts[0]),
+                        "gpu_vram_used_mb": float(parts[1]),
+                        "gpu_vram_total_mb": float(parts[2]),
+                    }
+        except Exception:
+            pass
+        return self._cached_gpu
+
+    def _run(self) -> None:
+        try:
+            self._probe.sample()
+        except Exception:
+            return
+        while not self._stop.wait(self._interval):
+            try:
+                ts_us = self._profiler._now_us()
+                metrics = self._probe.sample()
+                gpu = self._poll_gpu(time.perf_counter())
+                if gpu:
+                    metrics.update(gpu)
+                if metrics:
+                    self._profiler.record_hardware(ts_us, metrics)
+            except Exception:
+                continue
 
 
 class _PythonStackSampler:
@@ -128,7 +392,7 @@ class _PythonStackSampler:
 
 
 class NeuralProfiler:
-    """Thread-safe span/event recorder and Chrome Trace exporter."""
+    """Thread-safe span/event/hardware recorder and Chrome Trace exporter."""
 
     def __init__(self, output_dir: Path):
         self.output_dir = output_dir
@@ -139,7 +403,10 @@ class NeuralProfiler:
         self._pid = os.getpid()
         self._events_path = self.output_dir / "events.jsonl"
         self._events_fp = self._events_path.open("a", encoding="utf-8")
+        self._hw_path = self.output_dir / "hardware_metrics.jsonl"
+        self._hw_fp = self._hw_path.open("a", encoding="utf-8")
         self._events: list[dict[str, Any]] = []
+        self._hw_samples: list[dict[str, Any]] = []
         self._open_spans: dict[tuple[str, str], list[tuple[int, dict[str, Any]]]] = defaultdict(list)
         self._installed_hooks: set[str] = set()
         self._finalized = False
@@ -149,6 +416,12 @@ class NeuralProfiler:
         self._sampler: _PythonStackSampler | None = _PythonStackSampler(hz=hz) if py_sample_enabled else None
         if self._sampler is not None:
             self._sampler.start()
+
+        hw_enabled = os.getenv(_ENV_HW_SAMPLE, "1").strip().lower() in _TRUTHY
+        hw_ms = float(os.getenv(_ENV_HW_INTERVAL_MS, "250") or "250")
+        self._hw_sampler: _HardwareSampler | None = _HardwareSampler(self, interval_ms=hw_ms) if hw_enabled else None
+        if self._hw_sampler is not None:
+            self._hw_sampler.start()
 
         self._write_meta()
         atexit.register(self.finalize, reason="process_exit")
@@ -171,6 +444,12 @@ class NeuralProfiler:
             json.dumps(meta, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+
+    def record_hardware(self, ts_us: float, metrics: dict[str, float]) -> None:
+        sample = {"ts": round(ts_us, 2), **metrics}
+        with self._lock:
+            self._hw_samples.append(sample)
+            self._hw_fp.write(json.dumps(sample, ensure_ascii=False) + "\n")
 
     def record_span(
         self,
@@ -251,10 +530,7 @@ class NeuralProfiler:
         simple_key = (track, f"{prefix}:{node_name}")
 
         if phase == "Starting":
-            meta = {
-                "msg": msg,
-                "node": node_name,
-            }
+            meta = {"msg": msg, "node": node_name}
             if "next_list" in details and isinstance(details["next_list"], list):
                 meta["next_count"] = len(details["next_list"])
             with self._lock:
@@ -349,12 +625,15 @@ class NeuralProfiler:
     def flush(self) -> None:
         with self._lock:
             self._events_fp.flush()
+            self._hw_fp.flush()
 
     def export_artifacts(self, reason: str = "task_end") -> None:
         """Write timeline.json, python_stacks.folded.txt, and summary files."""
         with self._lock:
             self._events_fp.flush()
+            self._hw_fp.flush()
             events_copy = list(self._events)
+            hw_copy = list(self._hw_samples)
 
         trace_events: list[dict[str, Any]] = [
             {
@@ -401,6 +680,41 @@ class NeuralProfiler:
                 item["s"] = ev["s"]
             trace_events.append(item)
 
+        for s in hw_copy:
+            ts = s["ts"]
+            if "cpu_total_pct" in s or "cpu_proc_pct" in s:
+                trace_events.append({
+                    "ph": "C",
+                    "pid": self._pid,
+                    "name": "HW CPU (%)",
+                    "ts": ts,
+                    "args": {k: s[k] for k in ("cpu_total_pct", "cpu_proc_pct") if k in s},
+                })
+            if "gpu_util_pct" in s:
+                trace_events.append({
+                    "ph": "C",
+                    "pid": self._pid,
+                    "name": "HW GPU (%)",
+                    "ts": ts,
+                    "args": {"gpu_util_pct": s["gpu_util_pct"]},
+                })
+            if "ram_proc_mb" in s or "ram_total_pct" in s:
+                trace_events.append({
+                    "ph": "C",
+                    "pid": self._pid,
+                    "name": "HW Memory",
+                    "ts": ts,
+                    "args": {k: s[k] for k in ("ram_proc_mb", "ram_total_pct") if k in s},
+                })
+            if "disk_read_kbps" in s or "disk_write_kbps" in s:
+                trace_events.append({
+                    "ph": "C",
+                    "pid": self._pid,
+                    "name": "HW Disk (KB/s)",
+                    "ts": ts,
+                    "args": {k: s[k] for k in ("disk_read_kbps", "disk_write_kbps") if k in s},
+                })
+
         (self.output_dir / "timeline.json").write_text(
             json.dumps({"traceEvents": trace_events, "displayTimeUnit": "ms"}, ensure_ascii=False),
             encoding="utf-8",
@@ -416,7 +730,7 @@ class NeuralProfiler:
                 encoding="utf-8",
             )
 
-        summary = _build_summary(events_copy, py_samples=py_samples, top_stacks=top_stacks, reason=reason)
+        summary = _build_summary(events_copy, py_samples=py_samples, top_stacks=top_stacks, reason=reason, hw_samples=hw_copy)
         (self.output_dir / "profile_summary.json").write_text(
             json.dumps(summary, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -432,6 +746,8 @@ class NeuralProfiler:
         self._finalized = True
         if self._sampler is not None:
             self._sampler.stop()
+        if self._hw_sampler is not None:
+            self._hw_sampler.stop()
         try:
             self.export_artifacts(reason=reason)
         finally:
@@ -439,10 +755,12 @@ class NeuralProfiler:
                 if not self._events_fp.closed:
                     self._events_fp.flush()
                     self._events_fp.close()
+                if not self._hw_fp.closed:
+                    self._hw_fp.flush()
+                    self._hw_fp.close()
 
 
 def _merge_intervals(intervals: list[tuple[float, float]]) -> float:
-    """Return total covered duration (us) of potentially overlapping intervals."""
     if not intervals:
         return 0.0
     ordered = sorted(intervals)
@@ -465,6 +783,22 @@ def _percentile(values: list[float], pct: float) -> float:
     ordered = sorted(values)
     idx = min(len(ordered) - 1, max(0, int(round((pct / 100.0) * (len(ordered) - 1)))))
     return ordered[idx]
+
+
+def _summarize_hardware(hw_samples: list[dict[str, Any]]) -> dict[str, Any]:
+    if not hw_samples:
+        return {}
+    keys = ("cpu_total_pct", "cpu_proc_pct", "gpu_util_pct", "gpu_vram_used_mb", "ram_total_pct", "ram_proc_mb", "disk_read_kbps", "disk_write_kbps")
+    stats: dict[str, Any] = {"sample_count": len(hw_samples)}
+    for k in keys:
+        vals = [float(s[k]) for s in hw_samples if k in s and s[k] is not None]
+        if vals:
+            stats[k] = {
+                "avg": round(sum(vals) / len(vals), 2),
+                "p95": round(_percentile(vals, 95), 2),
+                "max": round(max(vals), 2),
+            }
+    return stats
 
 
 def _aggregate_spans(events: list[dict[str, Any]], *, track: str | None = None, cat_prefix: str | None = None) -> list[dict[str, Any]]:
@@ -517,14 +851,17 @@ def _build_summary(
     py_samples: int = 0,
     top_stacks: list[tuple[str, int]] | None = None,
     reason: str = "task_end",
+    hw_samples: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     spans = [e for e in events if e.get("ph") == "X"]
+    hw_summary = _summarize_hardware(hw_samples or [])
     if not spans:
         return {
             "reason": reason,
             "wall_ms": 0.0,
             "event_count": len(events),
             "breakdown_ms": {},
+            "hardware": hw_summary,
             "top_ipc": [],
             "top_maa_reco": [],
             "top_maa_action": [],
@@ -581,6 +918,7 @@ def _build_summary(
         "event_count": len(events),
         "span_count": len(spans),
         "breakdown_ms": breakdown,
+        "hardware": hw_summary,
         "top_ipc": _aggregate_spans(spans, track="py_ipc")[:25],
         "top_maa_reco": _aggregate_spans(spans, track="maa_reco")[:25],
         "top_maa_action": _aggregate_spans(spans, track="maa_action")[:25],
@@ -633,6 +971,19 @@ def _render_summary_markdown(summary: dict[str, Any]) -> str:
     ]
     for cat, stats in summary.get("breakdown_ms", {}).items():
         lines.append(f"| `{cat}` | {stats['wall_covered_ms']} | {stats['pct_of_run']}% |")
+
+    hw = summary.get("hardware") or {}
+    if len(hw) > 1:
+        lines.extend([
+            "",
+            f"## Hardware Telemetry Summary ({hw.get('sample_count', 0)} samples)",
+            "",
+            "| Metric | Avg | P95 | Max |",
+            "|---|---:|---:|---:|",
+        ])
+        for k, v in hw.items():
+            if isinstance(v, dict):
+                lines.append(f"| `{k}` | {v['avg']} | {v['p95']} | {v['max']} |")
 
     sections = [
         ("Top Python -> MAA IPC Calls (`run_recognition` / `run_task`)", summary.get("top_ipc", []), True),

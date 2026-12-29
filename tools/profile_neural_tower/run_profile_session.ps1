@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
     Run a coordinated Windows profiling session for MaaStellaSora neural auto-tower:
-      1. Enables in-process Python + MAA Framework C++ timeline tracing (MAA_NEURAL_PROFILE=1).
+      1. Enables in-process Python + MAA Framework C++ timeline & hardware telemetry tracing (MAA_NEURAL_PROFILE=1).
       2. Starts Windows ETW (WPR) recording for C++ Host + Agent stacks & CSwitch wait analysis.
       3. Auto-attaches py-spy --native to the Python Agent process for mixed Python+C++ call stacks.
-      4. Flushes py-spy cleanly on Ctrl+C (or timeout), stops WPR, and runs analyze_profile.py.
+      4. Flushes py-spy cleanly on Ctrl+C (or timeout), stops WPR, and builds timeline_viewer.html + feedback_report.md.
 .EXAMPLE
     # Run in an elevated (Administrator) PowerShell from the repo root:
     powershell -ExecutionPolicy Bypass -File tools\profile_neural_tower\run_profile_session.ps1
@@ -48,6 +48,7 @@ if (-not $isAdmin) {
 $env:MAA_NEURAL_PROFILE = "1"
 $env:MAA_NEURAL_PROFILE_DIR = $sessionDir
 $env:MAA_NEURAL_PROFILE_PY_SAMPLE = "1"
+$env:MAA_NEURAL_PROFILE_HW_SAMPLE = "1"
 
 if (-not $env:_NT_SYMBOL_PATH) {
     $env:_NT_SYMBOL_PATH = "srv*C:\SymCache*https://msdl.microsoft.com/download/symbols"
@@ -57,7 +58,7 @@ Write-Host ""
 Write-Host "IMPORTANT: Make sure your MaaStellaSora client (MFA / MXU / MaaPiCli) inherits:" -ForegroundColor Yellow
 Write-Host "  MAA_NEURAL_PROFILE=1" -ForegroundColor White
 Write-Host "  MAA_NEURAL_PROFILE_DIR=$sessionDir" -ForegroundColor White
-Write-Host "Tip: Launch your client from THIS PowerShell window (or set User env vars before starting the client) so timeline.json and events.jsonl are written here." -ForegroundColor Gray
+Write-Host "Tip: Launch your client from THIS PowerShell window (or set User env vars before starting the client) so timeline.json, hardware_metrics.jsonl, and events.jsonl are written here." -ForegroundColor Gray
 Write-Host ""
 
 function Find-AgentProcess {
@@ -122,7 +123,7 @@ try {
     if (-not $SkipPySpy -and $agentProc -and $pyspy) {
         $rawOut = Join-Path $sessionDir "pyspy_mixed.raw.txt"
         Write-Host ""
-        Write-Host ">>> PROFILING IS ACTIVE (ETW + py-spy --native + In-Process Timeline) <<<" -ForegroundColor Green
+        Write-Host ">>> PROFILING IS ACTIVE (ETW + py-spy --native + In-Process Timeline + Hardware Telemetry) <<<" -ForegroundColor Green
         if ($DurationSeconds -gt 0) {
             Write-Host "Recording for $DurationSeconds seconds (or press Ctrl+C early to stop cleanly)..." -ForegroundColor White
         } else {
@@ -179,8 +180,9 @@ finally {
 
 Write-Host ""
 Write-Host "=== Profiling Session Complete ===" -ForegroundColor Green
-Write-Host "Feedback report (paste or upload this):  $(Join-Path $sessionDir 'feedback_report.md')" -ForegroundColor White
-Write-Host "Feedback zip (upload all light files):   $(Join-Path $sessionDir 'feedback_package.zip')" -ForegroundColor White
+Write-Host "Visual NLE Workbench (double-click to open): $(Join-Path $sessionDir 'timeline_viewer.html')" -ForegroundColor Cyan
+Write-Host "Feedback report (paste or upload this):      $(Join-Path $sessionDir 'feedback_report.md')" -ForegroundColor White
+Write-Host "Feedback zip (upload all light files):       $(Join-Path $sessionDir 'feedback_package.zip')" -ForegroundColor White
 Write-Host "Perfetto timeline (https://ui.perfetto.dev): $(Join-Path $sessionDir 'timeline.json')" -ForegroundColor White
 if (Test-Path $etlPath) {
     Write-Host "ETW trace (open in Windows Performance Analyzer): $etlPath" -ForegroundColor White

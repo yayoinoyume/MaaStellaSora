@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""Fuse in-process neural timeline, py-spy mixed native stacks, and ETW metadata
-into a unified Perfetto timeline and a concise feedback report for optimization.
+"""Fuse in-process neural timeline, hardware telemetry, py-spy mixed native stacks,
+and ETW metadata into:
+  - timeline_viewer.html (offline NLE-style multi-track visual workbench)
+  - feedback_report.md (concise text report for optimization)
+  - feedback_bundle.json & feedback_package.zip
 
 Usage:
     python tools/profile_neural_tower/analyze_profile.py <session_dir>
@@ -176,33 +179,86 @@ def _detect_suspicious_patterns(summary: dict[str, Any]) -> list[str]:
     return alerts
 
 
+def _generate_viewer_html(
+    session_dir: Path,
+    *,
+    events: list[dict[str, Any]],
+    hw_samples: list[dict[str, Any]],
+    summary: dict[str, Any],
+    pyspy: dict[str, Any],
+    alerts: list[str],
+    meta: dict[str, Any],
+) -> Path | None:
+    template_path = Path(__file__).resolve().parent / "viewer_template.html"
+    if not template_path.is_file():
+        return None
+    spans = [
+        {
+            "track": e.get("track", ""),
+            "cat": e.get("cat", ""),
+            "name": e.get("name", ""),
+            "ts": e.get("ts", 0),
+            "dur": e.get("dur", 0),
+            "args": e.get("args", {}),
+        }
+        for e in events
+        if e.get("ph") == "X"
+    ]
+    payload = {
+        "meta": meta,
+        "summary": summary,
+        "spans": spans,
+        "hardware": hw_samples,
+        "pyspy": pyspy,
+        "alerts": alerts,
+    }
+    raw_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    html = template_path.read_text(encoding="utf-8").replace("__PROFILE_DATA_JSON__", raw_json)
+    out_path = session_dir / "timeline_viewer.html"
+    out_path.write_text(html, encoding="utf-8")
+    return out_path
+
+
 def analyze_session(session_dir: Path, *, create_zip: bool = True) -> Path:
     session_dir = session_dir.resolve()
     meta_path = session_dir / "session_meta.json"
     summary_path = session_dir / "profile_summary.json"
     events_path = session_dir / "events.jsonl"
+    hw_path = session_dir / "hardware_metrics.jsonl"
 
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
     summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
+    events = _load_jsonl(events_path)
+    hw_samples = _load_jsonl(hw_path)
 
-    if not summary and events_path.is_file():
+    if not summary and events:
         repo_root = Path(__file__).resolve().parents[2]
         prof_file = repo_root / "agent" / "custom" / "climb_tower_neural" / "profiler.py"
         spec = importlib.util.spec_from_file_location("_neural_profiler_standalone", prof_file)
         mod = importlib.util.module_from_spec(spec)
         assert spec and spec.loader
         spec.loader.exec_module(mod)
-        events = _load_jsonl(events_path)
-        summary = mod._build_summary(events, reason="rebuilt_from_jsonl")
+        summary = mod._build_summary(events, reason="rebuilt_from_jsonl", hw_samples=hw_samples)
         summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
 
     pyspy_raw = _parse_pyspy_raw(session_dir / "pyspy_mixed.raw.txt")
     pyspy_ss = _parse_pyspy_speedscope(session_dir / "pyspy_mixed.speedscope.json")
+    pyspy = pyspy_raw or pyspy_ss
     etw_files = sorted(p.name for p in session_dir.glob("*.etl"))
     etw_summary_path = session_dir / "etw_wpa_summary.txt"
     etw_excerpt = etw_summary_path.read_text(encoding="utf-8", errors="ignore")[:8000] if etw_summary_path.is_file() else ""
 
     alerts = _detect_suspicious_patterns(summary)
+
+    viewer_path = _generate_viewer_html(
+        session_dir,
+        events=events,
+        hw_samples=hw_samples,
+        summary=summary,
+        pyspy=pyspy,
+        alerts=alerts,
+        meta=meta,
+    )
 
     bundle = {
         "generated_at": datetime.now().astimezone().isoformat(),
@@ -212,6 +268,7 @@ def analyze_session(session_dir: Path, *, create_zip: bool = True) -> Path:
         "pyspy_raw": pyspy_raw,
         "pyspy_speedscope": pyspy_ss,
         "etw_files": etw_files,
+        "viewer_html": viewer_path.name if viewer_path else None,
         "alerts": alerts,
     }
     (session_dir / "feedback_bundle.json").write_text(
@@ -228,6 +285,7 @@ def analyze_session(session_dir: Path, *, create_zip: bool = True) -> Path:
         f"- **Python**: `{str(meta.get('python_version', 'unknown')).splitlines()[0]}`",
         f"- **总运行时间 (Wall Time)**: `{summary.get('wall_ms', 0.0)} ms` ({summary.get('wall_ms', 0.0) / 1000.0:.2f} s)",
         f"- **ETW Trace 文件**: `{', '.join(etw_files) if etw_files else '未采集或未找到 .etl'}`",
+        f"- **离线时间线前端**: `{viewer_path.name if viewer_path else '未生成'}`",
         "",
         "## 2. 自动诊断提示",
     ]
@@ -246,6 +304,19 @@ def analyze_session(session_dir: Path, *, create_zip: bool = True) -> Path:
     ])
     for cat, stats in summary.get("breakdown_ms", {}).items():
         lines.append(f"| `{cat}` | {stats['wall_covered_ms']} | {stats['pct_of_run']}% |")
+
+    hw = summary.get("hardware") or {}
+    if len(hw) > 1:
+        lines.extend([
+            "",
+            f"## 4. 硬件负载统计 ({hw.get('sample_count', 0)} 个采样点)",
+            "",
+            "| 硬件指标 | 平均值 | P95 | 峰值 |",
+            "|---|---:|---:|---:|",
+        ])
+        for k, v in hw.items():
+            if isinstance(v, dict):
+                lines.append(f"| `{k}` | {v['avg']} | {v['p95']} | {v['max']} |")
 
     def _add_span_table(title: str, rows: list[dict[str, Any]], show_hits: bool = False) -> None:
         lines.extend(["", f"## {title}", ""])
@@ -268,20 +339,19 @@ def analyze_session(session_dir: Path, *, create_zip: bool = True) -> Path:
                     f"| `{r['name']}` | {r['count']} | {r['total_ms']} | {r['avg_ms']} | {r['p95_ms']} | {r['max_ms']} |"
                 )
 
-    _add_span_table("4. Top Python -> MAA C++ IPC 调用", summary.get("top_ipc", []), show_hits=True)
-    _add_span_table("5. Top MAA C++ 识别 (`Node.Recognition`)", summary.get("top_maa_reco", []), show_hits=True)
-    _add_span_table("6. Top MAA C++ 动作 (`Node.Action` / Delay / Freeze)", summary.get("top_maa_action", []), show_hits=True)
-    _add_span_table("7. Top MAA C++ 等游戏轮询 (`Node.NextList`)", summary.get("top_next_list", []), show_hits=True)
-    _add_span_table("8. Top Python Agent 回调", summary.get("top_py_callbacks", []))
-    _add_span_table("9. Top Python 神经网络推理 (NumPy)", summary.get("top_py_nn", []))
-    _add_span_table("10. Top Python 逻辑 / 背包 / UIFlow", summary.get("top_py_logic", []))
-    _add_span_table("11. Top Python SQLite / 磁盘 I/O", summary.get("top_py_io", []))
+    _add_span_table("5. Top Python -> MAA C++ IPC 调用", summary.get("top_ipc", []), show_hits=True)
+    _add_span_table("6. Top MAA C++ 识别 (`Node.Recognition`)", summary.get("top_maa_reco", []), show_hits=True)
+    _add_span_table("7. Top MAA C++ 动作 (`Node.Action` / Delay / Freeze)", summary.get("top_maa_action", []), show_hits=True)
+    _add_span_table("8. Top MAA C++ 等游戏轮询 (`Node.NextList`)", summary.get("top_next_list", []), show_hits=True)
+    _add_span_table("9. Top Python Agent 回调", summary.get("top_py_callbacks", []))
+    _add_span_table("10. Top Python 神经网络推理 (NumPy)", summary.get("top_py_nn", []))
+    _add_span_table("11. Top Python 逻辑 / 背包 / UIFlow", summary.get("top_py_logic", []))
+    _add_span_table("12. Top Python SQLite / 磁盘 I/O", summary.get("top_py_io", []))
 
-    pyspy = pyspy_raw or pyspy_ss
     if pyspy:
         lines.extend([
             "",
-            f"## 12. 混合调用栈热点 (`py-spy --native`, 来源: `{pyspy.get('source')}`)",
+            f"## 13. 混合调用栈热点 (`py-spy --native`, 来源: `{pyspy.get('source')}`)",
             "",
             "| 占比 | 样本/权重 | 栈顶函数 (Python / C++ Native) |",
             "|---:|---:|---|",
@@ -301,7 +371,7 @@ def analyze_session(session_dir: Path, *, create_zip: bool = True) -> Path:
             lines.append(f"| {item['pct']}% | {val} | `{item['stack']}` |")
 
     if etw_excerpt:
-        lines.extend(["", "## 13. ETW / WPA 摘要节选", "", "```text", etw_excerpt, "```"])
+        lines.extend(["", "## 14. ETW / WPA 摘要节选", "", "```text", etw_excerpt, "```"])
 
     report_path = session_dir / "feedback_report.md"
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -309,11 +379,13 @@ def analyze_session(session_dir: Path, *, create_zip: bool = True) -> Path:
     if create_zip:
         zip_path = session_dir / "feedback_package.zip"
         include_names = [
+            "timeline_viewer.html",
             "feedback_report.md",
             "feedback_bundle.json",
             "profile_summary.md",
             "profile_summary.json",
             "timeline.json",
+            "hardware_metrics.jsonl",
             "session_meta.json",
             "python_stacks.folded.txt",
             "pyspy_mixed.raw.txt",
@@ -335,7 +407,8 @@ def main() -> int:
     parser.add_argument("--no-zip", action="store_true", help="Skip generating feedback_package.zip")
     args = parser.parse_args()
     report = analyze_session(args.session_dir, create_zip=not args.no_zip)
-    print(f"[OK] Feedback report generated: {report}")
+    print(f"[OK] Visual NLE timeline viewer: {args.session_dir.resolve() / 'timeline_viewer.html'}")
+    print(f"[OK] Feedback report generated:  {report}")
     if not args.no_zip:
         print(f"[OK] Feedback package generated: {args.session_dir.resolve() / 'feedback_package.zip'}")
     return 0

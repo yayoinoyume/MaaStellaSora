@@ -1,0 +1,830 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MaaStellaSora 神经网络爬塔时间线工作台 (NLE Profiler)</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --bg-panel: #161922;
+    --bg-elev: #1d212d;
+    --border: #2a3040;
+    --text: #e6ebf5;
+    --muted: #8e98ad;
+    --accent: #4f8cff;
+    --playhead: #ff4d5a;
+    --c-wait: #22c55e;
+    --c-reco: #3b82f6;
+    --c-reco-miss: #eab308;
+    --c-action: #6366f1;
+    --c-cb: #f97316;
+    --c-ipc: #ec4899;
+    --c-nn: #ef4444;
+    --c-logic: #14b8a6;
+    --c-io: #a16207;
+    --c-task: #64748b;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 13px;
+  }
+  .app { display: flex; flex-direction: column; height: 100vh; }
+  .topbar {
+    display: flex; align-items: center; gap: 12px;
+    padding: 8px 14px; background: var(--bg-panel); border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .brand { font-weight: 700; font-size: 14px; letter-spacing: .2px; display: flex; align-items: center; gap: 8px; }
+  .brand .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--c-wait); box-shadow: 0 0 8px var(--c-wait); }
+  .tabs { display: flex; gap: 4px; background: var(--bg); padding: 3px; border-radius: 7px; border: 1px solid var(--border); }
+  .tab {
+    border: 0; background: transparent; color: var(--muted); padding: 5px 11px; border-radius: 5px;
+    cursor: pointer; font-size: 12px; font-weight: 600;
+  }
+  .tab.active { background: var(--bg-elev); color: var(--text); }
+  .search { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+  .search input {
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    padding: 5px 10px; border-radius: 6px; width: 220px; font-size: 12px; outline: none;
+  }
+  .search input:focus { border-color: var(--accent); }
+  .btn {
+    background: var(--bg-elev); border: 1px solid var(--border); color: var(--text);
+    padding: 5px 10px; border-radius: 6px; cursor: pointer; font-size: 12px;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.active { background: #1d3560; border-color: var(--accent); color: #dbeafe; }
+
+  .kpi-strip {
+    display: flex; align-items: center; gap: 16px; padding: 8px 14px;
+    background: #131620; border-bottom: 1px solid var(--border); flex-shrink: 0; flex-wrap: wrap;
+  }
+  .kpi { display: flex; flex-direction: column; min-width: 96px; }
+  .kpi .label { font-size: 11px; color: var(--muted); }
+  .kpi .val { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .ratio-wrap { flex: 1; min-width: 280px; display: flex; flex-direction: column; gap: 4px; }
+  .ratio-header { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
+  .ratio-bar {
+    height: 10px; border-radius: 5px; background: var(--bg-elev); overflow: hidden; display: flex;
+    border: 1px solid var(--border);
+  }
+  .ratio-seg { height: 100%; transition: width .2s ease; }
+  .legend { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 4px; }
+  .swatch { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+
+  .view { display: none; flex: 1; min-height: 0; flex-direction: column; }
+  .view.active { display: flex; }
+
+  .minimap-bar {
+    height: 36px; background: #11141d; border-bottom: 1px solid var(--border);
+    position: relative; flex-shrink: 0; cursor: ew-resize;
+  }
+  .minimap-bar canvas { width: 100%; height: 100%; display: block; }
+
+  .nle-body { flex: 1; min-height: 0; display: flex; position: relative; overflow: hidden; }
+  .track-sidebar {
+    width: 215px; flex-shrink: 0; background: var(--bg-panel); border-right: 1px solid var(--border);
+    overflow: hidden; user-select: none;
+  }
+  .sidebar-ruler-pad {
+    height: 28px; border-bottom: 1px solid var(--border); padding: 0 10px;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; color: var(--muted); background: #141822;
+  }
+  .track-labels { position: relative; }
+  .track-label {
+    display: flex; align-items: center; justify-content: space-between; padding: 0 10px;
+    border-bottom: 1px solid #202534; font-size: 11.5px; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .track-label.hw { background: #141a24; color: #93c5fd; font-weight: 600; }
+  .track-label .badge {
+    font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums;
+    background: var(--bg); padding: 1px 5px; border-radius: 4px;
+  }
+
+  .canvas-wrap {
+    flex: 1; position: relative; overflow: hidden; background: var(--bg);
+    cursor: grab;
+  }
+  .canvas-wrap.selecting { cursor: crosshair; }
+  .canvas-wrap:active { cursor: grabbing; }
+  .canvas-wrap canvas { width: 100%; height: 100%; display: block; }
+
+  .tooltip {
+    position: fixed; pointer-events: none; z-index: 40; display: none;
+    background: rgba(18, 22, 32, 0.96); border: 1px solid #39435a; border-radius: 7px;
+    padding: 8px 10px; max-width: 380px; box-shadow: 0 8px 24px rgba(0,0,0,.45);
+    font-size: 12px; line-height: 1.45;
+  }
+  .tooltip .tt-title { font-weight: 700; color: #fff; margin-bottom: 3px; word-break: break-all; }
+  .tooltip .tt-meta { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  .inspector {
+    height: 195px; flex-shrink: 0; background: var(--bg-panel); border-top: 1px solid var(--border);
+    display: flex; gap: 0; overflow: hidden;
+  }
+  .insp-col {
+    flex: 1; padding: 10px 14px; overflow-y: auto; border-right: 1px solid var(--border);
+  }
+  .insp-col:last-child { border-right: 0; }
+  .insp-title { font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; margin-bottom: 6px; }
+  .kv-grid { display: grid; grid-template-columns: 110px 1fr; gap: 4px 10px; font-size: 12px; }
+  .kv-grid .k { color: var(--muted); }
+  .kv-grid .v { color: var(--text); font-variant-numeric: tabular-nums; word-break: break-all; }
+
+  .scroll-pane { flex: 1; overflow-y: auto; padding: 14px 18px; }
+  .card {
+    background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px 14px; margin-bottom: 14px;
+  }
+  .card h3 { margin: 0 0 10px 0; font-size: 13.5px; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { padding: 6px 8px; border-bottom: 1px solid #222736; text-align: left; }
+  th { color: var(--muted); font-weight: 600; background: #141720; position: sticky; top: 0; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  code { font-family: "Cascadia Code", Consolas, monospace; font-size: 11.5px; color: #c7d2fe; }
+  .stack-bar { height: 6px; border-radius: 3px; background: var(--bg-elev); overflow: hidden; margin-top: 3px; }
+  .stack-fill { height: 100%; }
+  .tag-native { background: #3b1c2c; color: #f9a8d4; padding: 1px 5px; border-radius: 4px; font-size: 10px; margin-right: 4px; }
+  .tag-py { background: #1b2e3a; color: #7dd3fc; padding: 1px 5px; border-radius: 4px; font-size: 10px; margin-right: 4px; }
+  .hint { font-size: 11px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="brand"><span class="dot"></span>MaaStellaSora 神经网络爬塔 NLE 性能工作台</div>
+    <div class="tabs">
+      <button class="tab active" data-view="timeline">时间线工作台 (NLE)</button>
+      <button class="tab" data-view="hotspots">热点耗时排行</button>
+      <button class="tab" data-view="stacks">混合调用栈 (Python + C++)</button>
+    </div>
+    <div class="search">
+      <button class="btn" id="btnRangeMode" title="切换框选区间模式 (也可按住 Shift 拖动)">框选区间 (Shift+拖)</button>
+      <button class="btn" id="btnZoomIn">+</button>
+      <button class="btn" id="btnZoomOut">-</button>
+      <button class="btn" id="btnReset">重置视图</button>
+      <input id="searchInput" type="text" placeholder="搜索节点 / 函数 / DLL..." />
+    </div>
+  </div>
+
+  <div class="kpi-strip">
+    <div class="kpi"><span class="label">总时长 (Wall)</span><span class="val" id="kpiWall">-</span></div>
+    <div class="kpi"><span class="label">等游戏占比 (目标 100%)</span><span class="val" id="kpiWait" style="color:var(--c-wait)">-</span></div>
+    <div class="kpi"><span class="label">CPU 均/峰</span><span class="val" id="kpiCpu">-</span></div>
+    <div class="kpi"><span class="label">GPU 均/峰</span><span class="val" id="kpiGpu">-</span></div>
+    <div class="kpi"><span class="label">Agent 内存峰值</span><span class="val" id="kpiRam">-</span></div>
+    <div class="ratio-wrap">
+      <div class="ratio-header">
+        <span id="ratioTitle">全段关键路径构成</span>
+        <span class="hint">滚轮缩放 · 拖拽平移 · Shift+拖拽框选区间 · 点击片段看详情</span>
+      </div>
+      <div class="ratio-bar" id="ratioBar"></div>
+      <div class="legend" id="ratioLegend"></div>
+    </div>
+  </div>
+
+  <div class="view active" id="view-timeline">
+    <div class="minimap-bar"><canvas id="minimapCanvas"></canvas></div>
+    <div class="nle-body">
+      <div class="track-sidebar">
+        <div class="sidebar-ruler-pad"><span>轨道 (硬件 / 阶段 / 线程)</span><span id="cursorTimeLabel">0.00s</span></div>
+        <div class="track-labels" id="trackLabels"></div>
+      </div>
+      <div class="canvas-wrap" id="canvasWrap">
+        <canvas id="timelineCanvas"></canvas>
+      </div>
+    </div>
+    <div class="inspector">
+      <div class="insp-col" id="inspClip">
+        <div class="insp-title">选中片段详情 (Inspector)</div>
+        <div class="hint">点击时间线上任意片段查看精确耗时、参数与嵌套子调用。</div>
+      </div>
+      <div class="insp-col" id="inspRange">
+        <div class="insp-title">区间统计 / 游标时刻硬件</div>
+        <div class="hint">按住 Shift 在时间线上框选一段区间，实时统计该阶段「等游戏 vs MAA C++ vs Python」占比。</div>
+      </div>
+      <div class="insp-col" id="inspChildren">
+        <div class="insp-title">同时段关联调用 / 告警</div>
+        <div id="inspAlerts"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="view" id="view-hotspots">
+    <div class="scroll-pane" id="hotspotsPane"></div>
+  </div>
+
+  <div class="view" id="view-stacks">
+    <div class="scroll-pane" id="stacksPane"></div>
+  </div>
+</div>
+
+<div class="tooltip" id="tooltip"></div>
+
+<script>
+const DATA = __PROFILE_DATA_JSON__;
+
+const HW_TRACKS = [
+  { id: "hw_cpu", label: "HW CPU (% 总/进程)", height: 46, kind: "hw", unit: "%", maxVal: 100,
+    series: [
+      { key: "cpu_total_pct", color: "#38bdf8", label: "总CPU" },
+      { key: "cpu_proc_pct", color: "#f97316", label: "Agent" }
+    ] },
+  { id: "hw_gpu", label: "HW GPU (%)", height: 42, kind: "hw", unit: "%", maxVal: 100,
+    series: [{ key: "gpu_util_pct", color: "#a855f7", label: "GPU" }] },
+  { id: "hw_ram", label: "HW 内存 (Agent MB)", height: 42, kind: "hw", unit: "MB", maxVal: null,
+    series: [{ key: "ram_proc_mb", color: "#34d399", label: "RSS MB" }] },
+  { id: "hw_disk", label: "HW 磁盘 I/O (KB/s)", height: 38, kind: "hw", unit: "KB/s", maxVal: null,
+    series: [
+      { key: "disk_write_kbps", color: "#fbbf24", label: "Write" },
+      { key: "disk_read_kbps", color: "#60a5fa", label: "Read" }
+    ] },
+];
+
+const SW_TRACKS = [
+  { id: "tasker", label: "01 Tasker 生命周期", color: "#64748b", height: 26 },
+  { id: "pipeline_node", label: "02 MAA Pipeline 节点", color: "#475569", height: 28 },
+  { id: "next_list", label: "03 等游戏 (NextList)", color: "#22c55e", height: 30 },
+  { id: "maa_reco", label: "04 MAA C++ 识别 (OCR/TM)", color: "#3b82f6", height: 30 },
+  { id: "maa_action", label: "05 MAA C++ 动作/延迟", color: "#6366f1", height: 28 },
+  { id: "py_callback", label: "06 Python Agent 回调", color: "#f97316", height: 30 },
+  { id: "py_ipc", label: "07 Python → MAA IPC", color: "#ec4899", height: 28 },
+  { id: "py_nn", label: "08 Python 神经网络 (NumPy)", color: "#ef4444", height: 28 },
+  { id: "py_logic", label: "09 Python 逻辑/背包/UIFlow", color: "#14b8a6", height: 28 },
+  { id: "py_io", label: "10 Python SQLite/磁盘 I/O", color: "#a16207", height: 26 },
+];
+
+const RULER_H = 28;
+const spans = (DATA.spans || []).map((s, idx) => ({ ...s, _id: idx, start: s.ts / 1000.0, durMs: s.dur / 1000.0, end: (s.ts + s.dur) / 1000.0 }));
+const hw = (DATA.hardware || []).map(h => ({ ...h, t: h.ts / 1000.0 }));
+
+const hasGpu = hw.some(h => h.gpu_util_pct !== undefined);
+const activeHwTracks = HW_TRACKS.filter(t => t.id !== "hw_gpu" || hasGpu);
+const allTracks = [...activeHwTracks, ...SW_TRACKS];
+
+const spansByTrack = {};
+for (const t of SW_TRACKS) spansByTrack[t.id] = [];
+for (const s of spans) {
+  if (spansByTrack[s.track]) spansByTrack[s.track].push(s);
+}
+
+let minTime = 0, maxTime = 1000;
+if (spans.length || hw.length) {
+  const tsList = [];
+  if (spans.length) { tsList.push(spans[0].start); tsList.push(spans[spans.length - 1].end); }
+  for (const s of spans) { if (s.start < tsList[0]) tsList[0] = s.start; if (s.end > tsList[1]) tsList[1] = s.end; }
+  for (const h of hw) { if (tsList.length === 0) { tsList.push(h.t, h.t); } else { if (h.t < tsList[0]) tsList[0] = h.t; if (h.t > tsList[1]) tsList[1] = h.t; } }
+  minTime = Math.max(0, tsList[0] - 20);
+  maxTime = Math.max(minTime + 100, tsList[1] + 50);
+}
+const totalDur = maxTime - minTime;
+
+let viewStart = minTime;
+let viewEnd = maxTime;
+let scrollY = 0;
+let hoverX = null;
+let hoverSpan = null;
+let selectedSpan = null;
+let rangeStart = null;
+let rangeEnd = null;
+let rangeMode = false;
+let searchTerm = "";
+
+let yCursor = RULER_H;
+for (const t of allTracks) {
+  t.y = yCursor;
+  yCursor += t.height;
+}
+const totalContentHeight = yCursor + 40;
+
+const fmtMs = ms => ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${ms.toFixed(1)}ms`;
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function mergeCoverage(intervals) {
+  if (!intervals.length) return 0;
+  intervals.sort((a, b) => a[0] - b[0]);
+  let [cs, ce] = intervals[0], tot = 0;
+  for (let i = 1; i < intervals.length; i++) {
+    const [s, e] = intervals[i];
+    if (s <= ce) { if (e > ce) ce = e; }
+    else { tot += ce - cs; cs = s; ce = e; }
+  }
+  return tot + (ce - cs);
+}
+
+function computeRangeBreakdown(a, b) {
+  const lo = Math.min(a, b), hi = Math.max(a, b);
+  const win = Math.max(0.001, hi - lo);
+  const buckets = { wait: [], reco: [], action: [], ipc: [], nn: [], py: [], io: [] };
+  for (const s of spans) {
+    if (s.end < lo || s.start > hi) continue;
+    const cs = Math.max(lo, s.start), ce = Math.min(hi, s.end);
+    if (ce <= cs) continue;
+    if (s.track === "next_list" || s.cat === "wait_game") buckets.wait.push([cs, ce]);
+    else if (s.track === "maa_reco") buckets.reco.push([cs, ce]);
+    else if (s.track === "maa_action") buckets.action.push([cs, ce]);
+    else if (s.track === "py_ipc") buckets.ipc.push([cs, ce]);
+    else if (s.track === "py_nn") buckets.nn.push([cs, ce]);
+    else if (s.track === "py_io") buckets.io.push([cs, ce]);
+    else if (s.track === "py_callback" || s.track === "py_logic") buckets.py.push([cs, ce]);
+  }
+  const res = {};
+  for (const [k, ivs] of Object.entries(buckets)) {
+    const ms = mergeCoverage(ivs);
+    res[k] = { ms, pct: 100 * ms / win };
+  }
+  res.windowMs = win;
+  return res;
+}
+
+function renderRatioBar(a, b, labelText) {
+  const r = computeRangeBreakdown(a, b);
+  document.getElementById("ratioTitle").textContent = `${labelText} (${fmtMs(r.windowMs)})`;
+  const segs = [
+    { key: "wait", name: "等游戏", color: "var(--c-wait)", pct: r.wait.pct, ms: r.wait.ms },
+    { key: "reco", name: "MAA识别", color: "var(--c-reco)", pct: r.reco.pct, ms: r.reco.ms },
+    { key: "ipc", name: "IPC", color: "var(--c-ipc)", pct: r.ipc.pct, ms: r.ipc.ms },
+    { key: "nn", name: "NumPy推理", color: "var(--c-nn)", pct: r.nn.pct, ms: r.nn.ms },
+    { key: "py", name: "Python逻辑", color: "var(--c-cb)", pct: r.py.pct, ms: r.py.ms },
+    { key: "io", name: "磁盘I/O", color: "var(--c-io)", pct: r.io.pct, ms: r.io.ms },
+  ];
+  const sumPct = Math.max(100, segs.reduce((acc, s) => acc + s.pct, 0));
+  document.getElementById("ratioBar").innerHTML = segs.map(s =>
+    `<div class="ratio-seg" style="width:${(100 * s.pct / sumPct).toFixed(2)}%;background:${s.color}" title="${s.name}: ${fmtMs(s.ms)} (${s.pct.toFixed(1)}%)"></div>`
+  ).join("");
+  document.getElementById("ratioLegend").innerHTML = segs.map(s =>
+    `<span><i class="swatch" style="background:${s.color}"></i>${s.name} ${s.pct.toFixed(1)}%</span>`
+  ).join("");
+  return r;
+}
+
+(function initKpis() {
+  const sum = DATA.summary || {};
+  const hwSum = sum.hardware || {};
+  document.getElementById("kpiWall").textContent = fmtMs(sum.wall_ms || totalDur);
+  const waitPct = (sum.breakdown_ms && sum.breakdown_ms.wait_game_next_list) ? sum.breakdown_ms.wait_game_next_list.pct_of_run : 0;
+  document.getElementById("kpiWait").textContent = `${waitPct.toFixed(1)}%`;
+  document.getElementById("kpiCpu").textContent = hwSum.cpu_total_pct ? `${hwSum.cpu_total_pct.avg}% / ${hwSum.cpu_total_pct.max}%` : "无数据";
+  document.getElementById("kpiGpu").textContent = hwSum.gpu_util_pct ? `${hwSum.gpu_util_pct.avg}% / ${hwSum.gpu_util_pct.max}%` : "N/A";
+  document.getElementById("kpiRam").textContent = hwSum.ram_proc_mb ? `${hwSum.ram_proc_mb.max} MB` : "无数据";
+  renderRatioBar(minTime, maxTime, "全段关键路径构成");
+
+  const alerts = DATA.alerts || [];
+  document.getElementById("inspAlerts").innerHTML = alerts.length
+    ? alerts.map(a => `<div style="margin-bottom:5px;color:#fde68a">• ${esc(a)}</div>`).join("")
+    : `<div class="hint">未触发自动异常告警。</div>`;
+})();
+
+const trackLabelsEl = document.getElementById("trackLabels");
+function renderSidebar() {
+  trackLabelsEl.style.transform = `translateY(${-scrollY}px)`;
+  trackLabelsEl.innerHTML = allTracks.map(t => {
+    const count = t.kind === "hw" ? `${hw.length}点` : `${(spansByTrack[t.id] || []).length}`;
+    return `<div class="track-label ${t.kind === "hw" ? "hw" : ""}" style="height:${t.height}px" title="${esc(t.label)}">
+      <span>${esc(t.label)}</span><span class="badge">${count}</span>
+    </div>`;
+  }).join("");
+}
+renderSidebar();
+
+const canvas = document.getElementById("timelineCanvas");
+const ctx = canvas.getContext("2d");
+const wrap = document.getElementById("canvasWrap");
+const miniCanvas = document.getElementById("minimapCanvas");
+const miniCtx = miniCanvas.getContext("2d");
+
+function resizeCanvases() {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = wrap.getBoundingClientRect();
+  canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+  canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const mRect = miniCanvas.getBoundingClientRect();
+  miniCanvas.width = Math.max(1, Math.floor(mRect.width * dpr));
+  miniCanvas.height = Math.max(1, Math.floor(mRect.height * dpr));
+  miniCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawAll();
+}
+window.addEventListener("resize", resizeCanvases);
+
+function timeToX(t, w) { return ((t - viewStart) / (viewEnd - viewStart)) * w; }
+function xToTime(x, w) { return viewStart + (x / w) * (viewEnd - viewStart); }
+
+function drawMinimap() {
+  const w = miniCanvas.clientWidth, h = miniCanvas.clientHeight;
+  miniCtx.clearRect(0, 0, w, h);
+  miniCtx.fillStyle = "#11141d";
+  miniCtx.fillRect(0, 0, w, h);
+
+  for (const s of spans) {
+    const x1 = ((s.start - minTime) / totalDur) * w;
+    const x2 = ((s.end - minTime) / totalDur) * w;
+    const tObj = SW_TRACKS.find(t => t.id === s.track);
+    miniCtx.fillStyle = tObj ? tObj.color : "#64748b";
+    miniCtx.globalAlpha = 0.55;
+    miniCtx.fillRect(x1, 4, Math.max(1, x2 - x1), h - 8);
+  }
+  miniCtx.globalAlpha = 1;
+
+  const vx1 = ((viewStart - minTime) / totalDur) * w;
+  const vx2 = ((viewEnd - minTime) / totalDur) * w;
+  miniCtx.fillStyle = "rgba(79, 140, 255, 0.22)";
+  miniCtx.fillRect(vx1, 0, Math.max(4, vx2 - vx1), h);
+  miniCtx.strokeStyle = "#4f8cff";
+  miniCtx.lineWidth = 1.5;
+  miniCtx.strokeRect(vx1 + 0.5, 0.5, Math.max(4, vx2 - vx1) - 1, h - 1);
+}
+
+function drawAll() {
+  drawMinimap();
+  const w = wrap.clientWidth, h = wrap.clientHeight;
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = "#0f1117";
+  ctx.fillRect(0, 0, w, h);
+
+  const spanMs = viewEnd - viewStart;
+  const targetTicks = Math.max(4, Math.floor(w / 110));
+  const rawStep = spanMs / targetTicks;
+  const steps = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 30000, 60000];
+  const step = steps.find(s => s >= rawStep) || 60000;
+  const firstTick = Math.ceil(viewStart / step) * step;
+
+  ctx.strokeStyle = "#1b2030";
+  ctx.lineWidth = 1;
+  for (let t = firstTick; t <= viewEnd; t += step) {
+    const x = Math.round(timeToX(t, w)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(x, RULER_H); ctx.lineTo(x, h); ctx.stroke();
+  }
+
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, RULER_H, w, h - RULER_H); ctx.clip();
+
+  for (const tr of allTracks) {
+    const ty = tr.y - scrollY;
+    if (ty + tr.height < RULER_H || ty > h) continue;
+
+    ctx.fillStyle = tr.kind === "hw" ? "#121722" : "#0f1117";
+    ctx.fillRect(0, ty, w, tr.height);
+    ctx.strokeStyle = "#1e2332";
+    ctx.beginPath(); ctx.moveTo(0, ty + tr.height - 0.5); ctx.lineTo(w, ty + tr.height - 0.5); ctx.stroke();
+
+    if (tr.kind === "hw") {
+      if (hw.length >= 2) {
+        let maxV = tr.maxVal;
+        if (maxV === null) {
+          maxV = 10;
+          for (const p of hw) for (const ser of tr.series) if (p[ser.key] > maxV) maxV = p[ser.key];
+          maxV *= 1.15;
+        }
+        for (const ser of tr.series) {
+          ctx.beginPath();
+          let started = false, firstX = 0, lastX = 0;
+          for (let i = 0; i < hw.length; i++) {
+            const p = hw[i];
+            if (p[ser.key] === undefined) continue;
+            if (p.t < viewStart - 1000 || p.t > viewEnd + 1000) continue;
+            const px = timeToX(p.t, w);
+            const py = ty + tr.height - 4 - Math.min(1, p[ser.key] / maxV) * (tr.height - 10);
+            if (!started) { ctx.moveTo(px, py); firstX = px; started = true; }
+            else ctx.lineTo(px, py);
+            lastX = px;
+          }
+          if (started) {
+            ctx.strokeStyle = ser.color;
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+            ctx.lineTo(lastX, ty + tr.height - 2);
+            ctx.lineTo(firstX, ty + tr.height - 2);
+            ctx.closePath();
+            ctx.fillStyle = ser.color + "22";
+            ctx.fill();
+          }
+        }
+      }
+      continue;
+    }
+
+    const list = spansByTrack[tr.id] || [];
+    const padY = 4;
+    const barH = tr.height - padY * 2;
+    const q = searchTerm.trim().toLowerCase();
+
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      if (s.end < viewStart || s.start > viewEnd) continue;
+      const x1 = timeToX(s.start, w);
+      const x2 = timeToX(s.end, w);
+      const bw = Math.max(1.5, x2 - x1);
+      const isMatch = q && s.name.toLowerCase().includes(q);
+      const isSel = selectedSpan && selectedSpan._id === s._id;
+      const isMiss = s.cat === "maa_cpp_reco_miss" || (s.args && s.args.hit === false);
+
+      ctx.fillStyle = isMiss ? "#b45309" : tr.color;
+      ctx.globalAlpha = q && !isMatch ? 0.22 : (isMiss ? 0.72 : 0.88);
+      ctx.fillRect(x1, ty + padY, bw, barH);
+      ctx.globalAlpha = 1;
+
+      if (isSel || isMatch) {
+        ctx.strokeStyle = isSel ? "#ffffff" : "#fde047";
+        ctx.lineWidth = isSel ? 2 : 1.2;
+        ctx.strokeRect(x1 + 0.5, ty + padY + 0.5, Math.max(2, bw - 1), barH - 1);
+      }
+
+      if (bw > 44) {
+        ctx.save();
+        ctx.beginPath(); ctx.rect(x1 + 3, ty + padY, bw - 6, barH); ctx.clip();
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "11px -apple-system, Segoe UI, sans-serif";
+        ctx.fillText(`${s.name} (${fmtMs(s.durMs)})`, x1 + 4, ty + padY + barH - 6);
+        ctx.restore();
+      }
+    }
+  }
+
+  if (rangeStart !== null && rangeEnd !== null) {
+    const rx1 = timeToX(Math.min(rangeStart, rangeEnd), w);
+    const rx2 = timeToX(Math.max(rangeStart, rangeEnd), w);
+    ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
+    ctx.fillRect(rx1, RULER_H, rx2 - rx1, h - RULER_H);
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(rx1, RULER_H); ctx.lineTo(rx1, h);
+    ctx.moveTo(rx2, RULER_H); ctx.lineTo(rx2, h);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  ctx.fillStyle = "#141822";
+  ctx.fillRect(0, 0, w, RULER_H);
+  ctx.strokeStyle = "#2a3040";
+  ctx.beginPath(); ctx.moveTo(0, RULER_H - 0.5); ctx.lineTo(w, RULER_H - 0.5); ctx.stroke();
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "11px Consolas, monospace";
+  for (let t = firstTick; t <= viewEnd; t += step) {
+    const x = Math.round(timeToX(t, w)) + 0.5;
+    ctx.strokeStyle = "#3b4254";
+    ctx.beginPath(); ctx.moveTo(x, RULER_H - 7); ctx.lineTo(x, RULER_H); ctx.stroke();
+    ctx.fillText(fmtMs(t - minTime), x + 4, 17);
+  }
+
+  if (hoverX !== null) {
+    ctx.strokeStyle = "#ff4d5a";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(hoverX + 0.5, 0); ctx.lineTo(hoverX + 0.5, h); ctx.stroke();
+  }
+}
+
+function findSpanAt(mx, my) {
+  const w = wrap.clientWidth;
+  if (my < RULER_H) return null;
+  const contentY = my + scrollY;
+  const tr = allTracks.find(t => contentY >= t.y && contentY < t.y + t.height);
+  if (!tr || tr.kind === "hw") return null;
+  const tMs = xToTime(mx, w);
+  const list = spansByTrack[tr.id] || [];
+  let best = null;
+  for (const s of list) {
+    if (tMs >= s.start && tMs <= s.end) {
+      if (!best || s.durMs < best.durMs) best = s;
+    }
+  }
+  return best;
+}
+
+function findNearestHw(tMs) {
+  if (!hw.length) return null;
+  let lo = 0, hi = hw.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (hw[mid].t < tMs) lo = mid + 1; else hi = mid;
+  }
+  return hw[lo];
+}
+
+function showInspectorForSpan(s) {
+  selectedSpan = s;
+  const el = document.getElementById("inspClip");
+  if (!s) {
+    el.innerHTML = `<div class="insp-title">选中片段详情 (Inspector)</div><div class="hint">点击时间线上任意片段查看精确耗时、参数与嵌套子调用。</div>`;
+    return;
+  }
+  const hSnap = findNearestHw(s.start + s.durMs / 2);
+  const children = spans.filter(c => c._id !== s._id && c.start >= s.start - 0.5 && c.end <= s.end + 0.5).slice(0, 12);
+  el.innerHTML = `
+    <div class="insp-title">选中片段详情</div>
+    <div class="kv-grid">
+      <div class="k">名称</div><div class="v"><code>${esc(s.name)}</code></div>
+      <div class="k">轨道 / 分类</div><div class="v">${esc(s.track)} / ${esc(s.cat)}</div>
+      <div class="k">耗时</div><div class="v"><b>${fmtMs(s.durMs)}</b> (${fmtMs(s.start - minTime)} → ${fmtMs(s.end - minTime)})</div>
+      <div class="k">附加参数</div><div class="v"><code>${esc(JSON.stringify(s.args || {}))}</code></div>
+      ${hSnap ? `<div class="k">当时硬件</div><div class="v">CPU ${hSnap.cpu_total_pct ?? "-"}% (Agent ${hSnap.cpu_proc_pct ?? "-"}%) · RAM ${hSnap.ram_proc_mb ?? "-"}MB · GPU ${hSnap.gpu_util_pct ?? "N/A"}%</div>` : ""}
+    </div>
+  `;
+  if (children.length) {
+    document.getElementById("inspAlerts").innerHTML =
+      `<div class="hint" style="margin-bottom:4px">该片段内包含 ${children.length} 个子调用：</div>` +
+      children.map(c => `<div style="font-size:11.5px;margin-bottom:2px">• <code>${esc(c.name)}</code> <b>${fmtMs(c.durMs)}</b></div>`).join("");
+  }
+  drawAll();
+}
+
+let dragging = false, dragMode = "pan", dragStartX = 0, dragOrigStart = 0, dragOrigEnd = 0;
+
+wrap.addEventListener("mousedown", e => {
+  const rect = wrap.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  dragging = true;
+  dragStartX = mx;
+  if (e.shiftKey || rangeMode) {
+    dragMode = "range";
+    rangeStart = xToTime(mx, wrap.clientWidth);
+    rangeEnd = rangeStart;
+  } else {
+    dragMode = "pan";
+    dragOrigStart = viewStart;
+    dragOrigEnd = viewEnd;
+  }
+});
+
+window.addEventListener("mousemove", e => {
+  const rect = wrap.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const inside = mx >= 0 && mx <= rect.width && my >= 0 && my <= rect.height;
+
+  if (dragging) {
+    if (dragMode === "pan") {
+      const dx = mx - dragStartX;
+      const dt = -(dx / Math.max(1, rect.width)) * (dragOrigEnd - dragOrigStart);
+      const span = dragOrigEnd - dragOrigStart;
+      viewStart = Math.max(minTime, Math.min(maxTime - span, dragOrigStart + dt));
+      viewEnd = viewStart + span;
+    } else if (dragMode === "range") {
+      rangeEnd = Math.max(minTime, Math.min(maxTime, xToTime(mx, rect.width)));
+      const r = renderRatioBar(rangeStart, rangeEnd, "框选区间构成");
+      document.getElementById("inspRange").innerHTML = `
+        <div class="insp-title">框选区间分析 (${fmtMs(r.windowMs)})</div>
+        <div class="kv-grid">
+          <div class="k">区间范围</div><div class="v">${fmtMs(Math.min(rangeStart, rangeEnd) - minTime)} → ${fmtMs(Math.max(rangeStart, rangeEnd) - minTime)}</div>
+          <div class="k">等游戏</div><div class="v" style="color:var(--c-wait)"><b>${fmtMs(r.wait.ms)} (${r.wait.pct.toFixed(1)}%)</b></div>
+          <div class="k">MAA C++ 识别</div><div class="v">${fmtMs(r.reco.ms)} (${r.reco.pct.toFixed(1)}%)</div>
+          <div class="k">Python → IPC</div><div class="v">${fmtMs(r.ipc.ms)} (${r.ipc.pct.toFixed(1)}%)</div>
+          <div class="k">NumPy 推理</div><div class="v">${fmtMs(r.nn.ms)} (${r.nn.pct.toFixed(1)}%)</div>
+          <div class="k">Python 回调</div><div class="v">${fmtMs(r.py.ms)} (${r.py.pct.toFixed(1)}%)</div>
+        </div>
+      `;
+    }
+    drawAll();
+    return;
+  }
+
+  if (inside) {
+    hoverX = mx;
+    const tMs = xToTime(mx, rect.width);
+    document.getElementById("cursorTimeLabel").textContent = fmtMs(tMs - minTime);
+    const hit = findSpanAt(mx, my);
+    hoverSpan = hit;
+    const tt = document.getElementById("tooltip");
+    const hSnap = findNearestHw(tMs);
+    if (hit) {
+      tt.style.display = "block";
+      tt.style.left = `${Math.min(window.innerWidth - 390, e.clientX + 14)}px`;
+      tt.style.top = `${Math.min(window.innerHeight - 120, e.clientY + 14)}px`;
+      tt.innerHTML = `<div class="tt-title">${esc(hit.name)}</div>
+        <div class="tt-meta">耗时: <b>${fmtMs(hit.durMs)}</b> | 轨道: ${esc(hit.track)}</div>
+        ${hSnap ? `<div class="tt-meta">CPU ${hSnap.cpu_total_pct ?? "-"}% · Agent ${hSnap.cpu_proc_pct ?? "-"}% · RAM ${hSnap.ram_proc_mb ?? "-"}MB</div>` : ""}`;
+    } else if (my >= RULER_H && my + scrollY < RULER_H + activeHwTracks.reduce((a, b) => a + b.height, 0) && hSnap) {
+      tt.style.display = "block";
+      tt.style.left = `${Math.min(window.innerWidth - 260, e.clientX + 14)}px`;
+      tt.style.top = `${e.clientY + 14}px`;
+      tt.innerHTML = `<div class="tt-title">硬件快照 @ ${fmtMs(tMs - minTime)}</div>
+        <div class="tt-meta">CPU 总: ${hSnap.cpu_total_pct ?? "-"}% | Agent: ${hSnap.cpu_proc_pct ?? "-"}%<br/>
+        RAM: ${hSnap.ram_proc_mb ?? "-"} MB (${hSnap.ram_total_pct ?? "-"}%)<br/>
+        GPU: ${hSnap.gpu_util_pct ?? "N/A"}% | Disk W/R: ${hSnap.disk_write_kbps ?? 0}/${hSnap.disk_read_kbps ?? 0} KB/s</div>`;
+    } else {
+      tt.style.display = "none";
+    }
+    drawAll();
+  } else {
+    document.getElementById("tooltip").style.display = "none";
+  }
+});
+
+window.addEventListener("mouseup", e => {
+  if (!dragging) return;
+  const rect = wrap.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  if (dragMode === "pan" && Math.abs(mx - dragStartX) < 4) {
+    showInspectorForSpan(findSpanAt(mx, my));
+  }
+  dragging = false;
+});
+
+wrap.addEventListener("wheel", e => {
+  e.preventDefault();
+  if (e.shiftKey) {
+    scrollY = Math.max(0, Math.min(Math.max(0, totalContentHeight - wrap.clientHeight), scrollY + e.deltaY));
+    renderSidebar();
+    drawAll();
+    return;
+  }
+  const rect = wrap.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const anchor = xToTime(mx, rect.width);
+  const factor = e.deltaY > 0 ? 1.25 : 0.8;
+  const newSpan = Math.max(5, Math.min(totalDur, (viewEnd - viewStart) * factor));
+  const ratio = (anchor - viewStart) / (viewEnd - viewStart);
+  viewStart = Math.max(minTime, anchor - newSpan * ratio);
+  viewEnd = Math.min(maxTime, viewStart + newSpan);
+  if (viewEnd - viewStart < newSpan) viewStart = Math.max(minTime, viewEnd - newSpan);
+  drawAll();
+}, { passive: false });
+
+function zoomCenter(factor) {
+  const mid = (viewStart + viewEnd) / 2;
+  const newSpan = Math.max(5, Math.min(totalDur, (viewEnd - viewStart) * factor));
+  viewStart = Math.max(minTime, mid - newSpan / 2);
+  viewEnd = Math.min(maxTime, viewStart + newSpan);
+  drawAll();
+}
+document.getElementById("btnZoomIn").onclick = () => zoomCenter(0.65);
+document.getElementById("btnZoomOut").onclick = () => zoomCenter(1.5);
+document.getElementById("btnReset").onclick = () => {
+  viewStart = minTime; viewEnd = maxTime; rangeStart = rangeEnd = null;
+  renderRatioBar(minTime, maxTime, "全段关键路径构成");
+  drawAll();
+};
+document.getElementById("btnRangeMode").onclick = function () {
+  rangeMode = !rangeMode;
+  this.classList.toggle("active", rangeMode);
+  wrap.classList.toggle("selecting", rangeMode);
+};
+document.getElementById("searchInput").oninput = e => { searchTerm = e.target.value; drawAll(); };
+
+document.querySelectorAll(".tab").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById(`view-${btn.dataset.view}`).classList.add("active");
+    if (btn.dataset.view === "timeline") resizeCanvases();
+  };
+});
+
+(function populateTables() {
+  const sum = DATA.summary || {};
+  const mkTable = (title, rows, showHits) => {
+    if (!rows || !rows.length) return "";
+    return `<div class="card"><h3>${esc(title)}</h3><table><thead><tr>
+      <th>名称</th><th class="num">次数</th><th class="num">总耗时 (ms)</th><th class="num">平均</th><th class="num">P95</th><th class="num">最大</th>
+      ${showHits ? '<th class="num">命中/未命中</th>' : ''}
+    </tr></thead><tbody>${rows.map(r => `<tr>
+      <td><code>${esc(r.name)}</code></td><td class="num">${r.count}</td><td class="num"><b>${r.total_ms}</b></td>
+      <td class="num">${r.avg_ms}</td><td class="num">${r.p95_ms}</td><td class="num">${r.max_ms}</td>
+      ${showHits ? `<td class="num">${r.hits ?? 0}/${r.misses ?? 0}</td>` : ''}
+    </tr>`).join("")}</tbody></table></div>`;
+  };
+  document.getElementById("hotspotsPane").innerHTML =
+    mkTable("Top Python → MAA C++ IPC 调用", sum.top_ipc, true) +
+    mkTable("Top MAA C++ 识别 (Node.Recognition)", sum.top_maa_reco, true) +
+    mkTable("Top MAA C++ 动作 / 延迟 / 冻结等待", sum.top_maa_action, true) +
+    mkTable("Top 等游戏轮询 (Node.NextList)", sum.top_next_list, true) +
+    mkTable("Top Python Agent 回调", sum.top_py_callbacks, false) +
+    mkTable("Top Python 神经网络推理 (NumPy)", sum.top_py_nn, false) +
+    mkTable("Top Python 逻辑 / 背包 / UIFlow", sum.top_py_logic, false) +
+    mkTable("Top Python SQLite / 磁盘 I/O", sum.top_py_io, false);
+
+  const pyspy = DATA.pyspy || {};
+  const leaves = pyspy.top_leaves || [];
+  const stacks = pyspy.top_mixed_stacks || (sum.top_py_stacks || []);
+  const isNative = s => /\.(dll|pyd|so)|ntdll|kernel|maa|onnx|opencv|openblas/i.test(s);
+  document.getElementById("stacksPane").innerHTML = `
+    <div class="card">
+      <h3>栈顶热点函数 (${esc(pyspy.source || "进程内 Python 采样")})</h3>
+      ${leaves.length ? `<table><thead><tr><th>函数 / 模块</th><th class="num">占比</th><th class="num">样本</th></tr></thead><tbody>
+        ${leaves.map(l => `<tr><td>${isNative(l.frame) ? '<span class="tag-native">C++/Native</span>' : '<span class="tag-py">Python</span>'}<code>${esc(l.frame)}</code>
+          <div class="stack-bar"><div class="stack-fill" style="width:${Math.min(100, l.pct)}%;background:${isNative(l.frame) ? 'var(--c-ipc)' : 'var(--c-reco)'}"></div></div></td>
+          <td class="num"><b>${l.pct}%</b></td><td class="num">${l.samples ?? l.weight ?? 0}</td></tr>`).join("")}
+      </tbody></table>` : '<div class="hint">未检测到 py-spy --native 栈顶数据，请查看下方完整采样调用栈。</div>'}
+    </div>
+    <div class="card">
+      <h3>Top 混合调用栈 (Python + C++)</h3>
+      ${stacks.length ? `<table><thead><tr><th>调用栈</th><th class="num">占比</th><th class="num">样本</th></tr></thead><tbody>
+        ${stacks.map(st => `<tr><td><code>${esc(st.stack)}</code></td><td class="num"><b>${st.pct}%</b></td><td class="num">${st.samples ?? st.weight ?? 0}</td></tr>`).join("")}
+      </tbody></table>` : '<div class="hint">暂无调用栈样本。</div>'}
+    </div>
+  `;
+})();
+
+resizeCanvases();
+</script>
+</body>
+</html>
