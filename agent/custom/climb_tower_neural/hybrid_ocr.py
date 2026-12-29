@@ -14,45 +14,28 @@ import functools
 import json
 import os
 import threading
+import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 
-from maa.define import (
-    AlgorithmEnum,
-    MaaActId,
-    MaaBool,
-    MaaGlobalOption,
-    MaaGlobalOptionEnum,
-    MaaId,
-    MaaImageBufferHandle,
-    MaaImageListBufferHandle,
-    MaaInferenceDeviceEnum,
-    MaaInferenceExecutionProviderEnum,
-    MaaLoggingLevel,
-    MaaNodeId,
-    MaaOptionValue,
-    MaaOptionValueSize,
-    MaaRecoId,
-    MaaRectHandle,
-    MaaResId,
-    MaaResOption,
-    MaaResOptionEnum,
-    MaaResourceHandle,
-    MaaSize,
-    MaaStatus,
-    MaaStringBufferHandle,
-    MaaTaskId,
-    MaaTaskerHandle,
-    OCRResult,
-    RecognitionDetail,
-    Rect,
-    Status,
-)
-from maa.library import Library
+if TYPE_CHECKING:
+    from maa.define import (
+        MaaImageBufferHandle,
+        MaaImageListBufferHandle,
+        MaaInferenceDeviceEnum,
+        MaaInferenceExecutionProviderEnum,
+        MaaRectHandle,
+        MaaResourceHandle,
+        MaaStringBufferHandle,
+        MaaTaskerHandle,
+        RecognitionDetail,
+        Rect,
+    )
 
 DEFAULT_WEBGPU_AREA_THRESHOLD = 20_000
+MAX_CONSECUTIVE_FAILURES = 3
 
 _ALLOWED_OCR_PARAM_KEYS = frozenset({
     "expected",
@@ -97,9 +80,6 @@ _V1_FLAT_RECO_KEYS = frozenset({
     "all_of",
     "any_of",
 })
-
-_EMPTY_IMAGE = np.zeros((0, 0, 3), dtype=np.uint8)
-_EMPTY_IMAGE.setflags(write=False)
 
 
 def _env_enabled() -> bool:
@@ -193,6 +173,8 @@ class _NativeMaaFramework:
 
     @staticmethod
     def resolve_dll_path() -> Path:
+        from maa.library import Library
+
         candidates: list[Path] = []
         if Library.framework_libpath:
             candidates.append(Path(Library.framework_libpath))
@@ -211,6 +193,28 @@ class _NativeMaaFramework:
 
     @staticmethod
     def _bind_api(lib: ctypes.CDLL) -> None:
+        from maa.define import (
+            MaaActId,
+            MaaBool,
+            MaaGlobalOption,
+            MaaId,
+            MaaImageBufferHandle,
+            MaaImageListBufferHandle,
+            MaaNodeId,
+            MaaOptionValue,
+            MaaOptionValueSize,
+            MaaRecoId,
+            MaaRectHandle,
+            MaaResId,
+            MaaResOption,
+            MaaResourceHandle,
+            MaaSize,
+            MaaStatus,
+            MaaStringBufferHandle,
+            MaaTaskId,
+            MaaTaskerHandle,
+        )
+
         lib.MaaGlobalSetOption.restype = MaaBool
         lib.MaaGlobalSetOption.argtypes = [MaaGlobalOption, MaaOptionValue, MaaOptionValueSize]
 
@@ -321,6 +325,8 @@ class _NativeMaaFramework:
         lib.MaaImageListBufferDestroy.argtypes = [MaaImageListBufferHandle]
 
     def _configure_local_globals(self) -> None:
+        from maa.define import MaaGlobalOptionEnum, MaaLoggingLevel
+
         false_val = ctypes.c_bool(False)
         for opt in (
             MaaGlobalOptionEnum.SaveDraw,
@@ -347,6 +353,8 @@ class _NativeMaaFramework:
         return ctypes.string_at(ptr, size).decode("utf-8", errors="replace")
 
     def read_rect_buffer(self, handle: MaaRectHandle) -> Rect:
+        from maa.define import Rect
+
         return Rect(
             int(self.lib.MaaRectGetX(handle)),
             int(self.lib.MaaRectGetY(handle)),
@@ -366,6 +374,8 @@ class _LocalOcrWorker:
         device: MaaInferenceDeviceEnum,
         name: str,
     ):
+        from maa.define import MaaResOptionEnum, Status
+
         self._fw = fw
         self.name = name
         self._lock = threading.Lock()
@@ -478,6 +488,19 @@ class _LocalOcrWorker:
             self._lock.release()
 
     def recognize(self, entry: str, param: dict[str, Any], image: np.ndarray) -> Optional[RecognitionDetail]:
+        from maa.define import (
+            AlgorithmEnum,
+            MaaActId,
+            MaaBool,
+            MaaNodeId,
+            MaaRecoId,
+            MaaSize,
+            MaaStatus,
+            MaaTaskId,
+            OCRResult,
+            RecognitionDetail,
+        )
+
         param_bytes = json.dumps(param, ensure_ascii=False).encode("utf-8")
         lib = self._fw.lib
         with self._lock:
@@ -608,6 +631,8 @@ class HybridOcrRouter:
         self._stats_lock = threading.Lock()
         self._active = False
         self._disabled_reason: Optional[str] = None
+        self._tripped = False
+        self._consecutive_failures = 0
         self._app_dir: Optional[Path] = None
         self._logger: Any = None
         self._area_threshold = _env_area_threshold()
@@ -637,13 +662,55 @@ class HybridOcrRouter:
             "host_fallback": 0,
             "local_errors": 0,
         }
+        self.stats_ms = {
+            "local_cpu": 0.0,
+            "local_webgpu": 0.0,
+            "host_fallback": 0.0,
+        }
 
     def last_backend(self) -> Optional[str]:
         return getattr(self._tls, "last_backend", None)
 
-    def _inc_stat(self, key: str) -> None:
+    def _record_call(self, key: str, elapsed_ms: float = 0.0) -> None:
         with self._stats_lock:
             self.stats[key] = self.stats.get(key, 0) + 1
+            if key in self.stats_ms:
+                self.stats_ms[key] += elapsed_ms
+
+    def _record_local_failure(self, worker_name: Optional[str], reason: str) -> None:
+        tripped_webgpu = False
+        tripped_all = False
+        with self._stats_lock:
+            self.stats["local_errors"] += 1
+            self._consecutive_failures += 1
+            count = self._consecutive_failures
+            if count >= MAX_CONSECUTIVE_FAILURES:
+                self._consecutive_failures = 0
+                if worker_name == "local_webgpu" and not self._webgpu_failed:
+                    self._webgpu_failed = True
+                    tripped_webgpu = True
+                else:
+                    self._tripped = True
+                    tripped_all = True
+
+        if tripped_webgpu:
+            self._log_debug(
+                "[HybridOCR] local_webgpu 连续失败 %d 次（%s），本轮已熔断并切回本地 CPU",
+                MAX_CONSECUTIVE_FAILURES,
+                reason,
+            )
+        elif tripped_all:
+            self._log_debug(
+                "[HybridOCR] 本地 OCR 连续失败 %d 次（%s），本轮已熔断并回退 Host",
+                MAX_CONSECUTIVE_FAILURES,
+                reason,
+            )
+        else:
+            self._log_once_error(f"[HybridOCR] 本地 OCR 执行异常，已自动回退 Host: {reason}")
+
+    def _reset_consecutive_failures(self) -> None:
+        with self._stats_lock:
+            self._consecutive_failures = 0
 
     def install_context_hook(self) -> None:
         """Install lightweight Context hooks once (must run BEFORE profiler wraps Context)."""
@@ -659,12 +726,15 @@ class HybridOcrRouter:
 
             @functools.wraps(orig_reco)
             def hybrid_run_recognition(self_ctx, entry, image, pipeline_override=None):
-                if router._active and router._disabled_reason is None:
+                active = router._active
+                if active and router._disabled_reason is None and not router._tripped:
                     detail = router._try_local_ocr(self_ctx, entry, image, pipeline_override)
                     if detail is not None:
                         return detail
-                router._inc_stat("host_fallback")
+                t0 = time.perf_counter() if active else 0.0
                 result = orig_reco(self_ctx, entry, image, pipeline_override)
+                if active:
+                    router._record_call("host_fallback", (time.perf_counter() - t0) * 1000.0)
                 router._tls.last_backend = "host"
                 return result
 
@@ -694,6 +764,8 @@ class HybridOcrRouter:
                 self._active = False
                 self._disabled_reason = "disabled_by_env"
                 return
+            self._tripped = False
+            self._consecutive_failures = 0
             self._active = True
 
     def deactivate(self) -> None:
@@ -708,20 +780,33 @@ class HybridOcrRouter:
     def log_summary(self, *, reset: bool = True) -> None:
         with self._stats_lock:
             snap = dict(self.stats)
+            snap_ms = dict(self.stats_ms)
             if reset:
                 for k in self.stats:
                     self.stats[k] = 0
+                for k in self.stats_ms:
+                    self.stats_ms[k] = 0.0
         if self._logger is None:
             return
-        total = snap["local_cpu"] + snap["local_webgpu"]
-        if total == 0 and snap["local_errors"] == 0:
+        total_any = (
+            snap["local_cpu"]
+            + snap["local_webgpu"]
+            + snap["host_fallback"]
+            + snap["local_errors"]
+        )
+        if total_any == 0:
             return
-        self._logger.info(
-            "[HybridOCR] 本轮统计: local_cpu=%d, local_webgpu=%d, host=%d, errors=%d",
+        self._log_debug(
+            "[HybridOCR] 本轮统计: local_cpu=%d (%.0fms), local_webgpu=%d (%.0fms), "
+            "host=%d (%.0fms), errors=%d, tripped=%s",
             snap["local_cpu"],
+            snap_ms["local_cpu"],
             snap["local_webgpu"],
+            snap_ms["local_webgpu"],
             snap["host_fallback"],
+            snap_ms["host_fallback"],
             snap["local_errors"],
+            self._tripped,
         )
 
     def _atexit_close(self) -> None:
@@ -794,6 +879,8 @@ class HybridOcrRouter:
         override_node: Optional[dict[str, Any]] = None
         if pipeline_override is not None:
             if not isinstance(pipeline_override, dict):
+                return None
+            if entry not in pipeline_override and any(k in _V1_FLAT_RECO_KEYS for k in pipeline_override):
                 return None
             raw_ov = pipeline_override.get(entry)
             if raw_ov is not None:
@@ -882,8 +969,10 @@ class HybridOcrRouter:
         return param
 
     def _ensure_workers(self, model_dir: Path, need_webgpu: bool) -> Optional[_LocalOcrWorker]:
+        from maa.define import MaaInferenceDeviceEnum, MaaInferenceExecutionProviderEnum
+
         with self._init_lock:
-            if not self._active or self._disabled_reason is not None:
+            if not self._active or self._disabled_reason is not None or self._tripped:
                 return None
 
             # If model_dir changed (e.g., user switched between KR and non-KR server), reload workers
@@ -915,9 +1004,9 @@ class HybridOcrRouter:
                         name="local_cpu",
                     )
                     self._model_dir = model_dir
-                    if not self._logged_ready and self._logger is not None:
+                    if not self._logged_ready:
                         self._logged_ready = True
-                        self._logger.info(
+                        self._log_debug(
                             "[HybridOCR] 本地混合 OCR 已就绪（CPU + WebGPU 按需启用，WebGPU 面积阈值=%d px²，模型=%s）",
                             self._area_threshold,
                             model_dir.parents[1].name,
@@ -937,22 +1026,25 @@ class HybridOcrRouter:
                             MaaInferenceDeviceEnum.Auto,
                             name="local_webgpu",
                         )
-                        if not self._logged_webgpu_ready and self._logger is not None:
+                        if not self._logged_webgpu_ready:
                             self._logged_webgpu_ready = True
-                            self._logger.info("[HybridOCR] 本地 WebGPU OCR 引擎已启用（用于中大 ROI det+rec）")
+                            self._log_debug("[HybridOCR] 本地 WebGPU OCR 引擎已启用（用于中大 ROI det+rec）")
                     except Exception as exc:
                         self._webgpu_failed = True
-                        if self._logger is not None:
-                            self._logger.warning("[HybridOCR] 本地 WebGPU 初始化失败，中大 ROI 将使用本地 CPU: %s", exc)
+                        self._log_debug("[HybridOCR] 本地 WebGPU 初始化失败，中大 ROI 将使用本地 CPU: %s", exc)
                 if self._webgpu_worker is not None:
                     return self._webgpu_worker
 
             return self._cpu_worker
 
+    def _log_debug(self, message: str, *args: Any) -> None:
+        if self._logger is not None:
+            self._logger.debug(message, *args)
+
     def _log_once_error(self, message: str) -> None:
         if not self._logged_error and self._logger is not None:
             self._logged_error = True
-            self._logger.warning(message)
+            self._logger.debug(message)
 
     def _try_local_ocr(
         self,
@@ -961,6 +1053,7 @@ class HybridOcrRouter:
         image: Any,
         pipeline_override: Optional[dict[str, Any]],
     ) -> Optional[RecognitionDetail]:
+        worker_name: Optional[str] = None
         try:
             param = self._resolve_ocr_param(context, entry, pipeline_override)
             if param is None:
@@ -989,17 +1082,21 @@ class HybridOcrRouter:
             worker = self._ensure_workers(model_dir, need_webgpu=need_webgpu)
             if worker is None:
                 return None
+            worker_name = worker.name
 
+            t0 = time.perf_counter()
             detail = worker.recognize(entry, param, bgr)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if detail is None:
+                self._record_local_failure(worker_name, f"{worker_name} returned None")
                 return None
 
-            self._tls.last_backend = worker.name
-            self._inc_stat(worker.name)
+            self._reset_consecutive_failures()
+            self._tls.last_backend = worker_name
+            self._record_call(worker_name, elapsed_ms)
             return detail
         except Exception as exc:
-            self._inc_stat("local_errors")
-            self._log_once_error(f"[HybridOCR] 本地 OCR 执行异常，已自动回退 Host: {exc}")
+            self._record_local_failure(worker_name, str(exc))
             return None
 
 
