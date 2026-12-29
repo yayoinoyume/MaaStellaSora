@@ -6,24 +6,24 @@
 <title>MaaStellaSora 神经网络爬塔时间线工作台 (NLE Profiler)</title>
 <style>
   :root {
-    --bg: #0f1117;
-    --bg-panel: #161922;
-    --bg-elev: #1d212d;
-    --border: #2a3040;
-    --text: #e6ebf5;
-    --muted: #8e98ad;
-    --accent: #4f8cff;
-    --playhead: #ff4d5a;
-    --c-wait: #22c55e;
-    --c-reco: #3b82f6;
-    --c-reco-miss: #eab308;
-    --c-action: #6366f1;
-    --c-cb: #f97316;
-    --c-ipc: #ec4899;
-    --c-nn: #ef4444;
-    --c-logic: #14b8a6;
-    --c-io: #a16207;
-    --c-task: #64748b;
+    --bg: #0a0d13;
+    --bg-panel: #121722;
+    --bg-elev: #1b2230;
+    --border: #2d3748;
+    --text: #f1f5fb;
+    --muted: #9fadc4;
+    --accent: #6ea8ff;
+    --playhead: #ff5a67;
+    --c-wait: #34d399;
+    --c-reco: #60a5fa;
+    --c-reco-miss: #fbbf24;
+    --c-action: #a78bfa;
+    --c-cb: #fb923c;
+    --c-ipc: #f472b6;
+    --c-nn: #f87171;
+    --c-logic: #2dd4bf;
+    --c-io: #facc15;
+    --c-task: #94a3b8;
   }
   * { box-sizing: border-box; }
   html, body {
@@ -266,7 +266,14 @@ const spans = (DATA.spans || []).map((s, idx) => ({ ...s, _id: idx, start: s.ts 
 const hw = (DATA.hardware || []).map(h => ({ ...h, t: h.ts / 1000.0 }));
 
 const hasGpu = hw.some(h => h.gpu_util_pct !== undefined);
-const activeHwTracks = HW_TRACKS.filter(t => t.id !== "hw_gpu" || hasGpu);
+const hasRam = hw.some(h => h.ram_proc_mb !== undefined);
+const hasDisk = hw.some(h => h.disk_read_kbps !== undefined || h.disk_write_kbps !== undefined);
+const activeHwTracks = HW_TRACKS.filter(t => {
+  if (t.id === "hw_gpu") return hasGpu;
+  if (t.id === "hw_ram") return hasRam;
+  if (t.id === "hw_disk") return hasDisk;
+  return true;
+});
 const allTracks = [...activeHwTracks, ...SW_TRACKS];
 
 const spansByTrack = {};
@@ -322,24 +329,46 @@ function mergeCoverage(intervals) {
 function computeRangeBreakdown(a, b) {
   const lo = Math.min(a, b), hi = Math.max(a, b);
   const win = Math.max(0.001, hi - lo);
-  const buckets = { wait: [], reco: [], action: [], ipc: [], nn: [], py: [], io: [] };
+  const list = [];
   for (const s of spans) {
-    if (s.end < lo || s.start > hi) continue;
-    const cs = Math.max(lo, s.start), ce = Math.min(hi, s.end);
-    if (ce <= cs) continue;
-    if (s.track === "next_list" || s.cat === "wait_game") buckets.wait.push([cs, ce]);
-    else if (s.track === "maa_reco") buckets.reco.push([cs, ce]);
-    else if (s.track === "maa_action") buckets.action.push([cs, ce]);
-    else if (s.track === "py_ipc") buckets.ipc.push([cs, ce]);
-    else if (s.track === "py_nn") buckets.nn.push([cs, ce]);
-    else if (s.track === "py_io") buckets.io.push([cs, ce]);
-    else if (s.track === "py_callback" || s.track === "py_logic") buckets.py.push([cs, ce]);
+    if (s.end <= lo || s.start >= hi) continue;
+    list.push({ s, cs: Math.max(lo, s.start), ce: Math.min(hi, s.end) });
   }
-  const res = {};
-  for (const [k, ivs] of Object.entries(buckets)) {
-    const ms = mergeCoverage(ivs);
-    res[k] = { ms, pct: 100 * ms / win };
+  const pts = [];
+  for (const it of list) {
+    pts.push([it.cs, 1, -(it.ce - it.cs), it]);
+    pts.push([it.ce, 0, 0, it]);
   }
+  pts.sort((p, q) => p[0] - q[0] || p[1] - q[1] || p[2] - q[2]);
+  const owned = new Map();
+  const stack = [];
+  let last = pts.length ? pts[0][0] : lo;
+  for (const pt of pts) {
+    const t = pt[0], kind = pt[1], it = pt[3];
+    const dt = t - last;
+    if (dt > 0 && stack.length) {
+      const top = stack[stack.length - 1];
+      owned.set(top, (owned.get(top) || 0) + dt);
+    }
+    last = t;
+    if (kind === 1) stack.push(it);
+    else { const i = stack.lastIndexOf(it); if (i >= 0) stack.splice(i, 1); }
+  }
+  const res = { wait: { ms: 0 }, reco: { ms: 0 }, action: { ms: 0 }, ipc: { ms: 0 }, nn: { ms: 0 }, py: { ms: 0 }, io: { ms: 0 }, pipeline: { ms: 0 } };
+  for (const [it, ms] of owned) {
+    const s = it.s;
+    let k = null;
+    if (s.track === "next_list" || s.cat === "wait_game") k = "wait";
+    else if (s.track === "maa_reco") k = "reco";
+    else if (s.track === "maa_action") k = "action";
+    else if (s.track === "py_ipc") k = "ipc";
+    else if (s.track === "py_nn") k = "nn";
+    else if (s.track === "py_io") k = "io";
+    else if (s.track === "pipeline_node") k = "pipeline";
+    else if (s.track === "py_callback" || s.track === "py_logic") k = "py";
+    if (k) res[k].ms += ms;
+  }
+  for (const k of Object.keys(res)) res[k].pct = 100 * res[k].ms / win;
   res.windowMs = win;
   return res;
 }
@@ -348,12 +377,14 @@ function renderRatioBar(a, b, labelText) {
   const r = computeRangeBreakdown(a, b);
   document.getElementById("ratioTitle").textContent = `${labelText} (${fmtMs(r.windowMs)})`;
   const segs = [
-    { key: "wait", name: "等游戏", color: "var(--c-wait)", pct: r.wait.pct, ms: r.wait.ms },
     { key: "reco", name: "MAA识别", color: "var(--c-reco)", pct: r.reco.pct, ms: r.reco.ms },
+    { key: "pipeline", name: "节点等待", color: "#94a3b8", pct: r.pipeline.pct, ms: r.pipeline.ms },
     { key: "ipc", name: "IPC", color: "var(--c-ipc)", pct: r.ipc.pct, ms: r.ipc.ms },
-    { key: "nn", name: "NumPy推理", color: "var(--c-nn)", pct: r.nn.pct, ms: r.nn.ms },
+    { key: "action", name: "动作", color: "var(--c-action)", pct: r.action.pct, ms: r.action.ms },
     { key: "py", name: "Python逻辑", color: "var(--c-cb)", pct: r.py.pct, ms: r.py.ms },
+    { key: "nn", name: "NumPy推理", color: "var(--c-nn)", pct: r.nn.pct, ms: r.nn.ms },
     { key: "io", name: "磁盘I/O", color: "var(--c-io)", pct: r.io.pct, ms: r.io.ms },
+    { key: "wait", name: "等游戏", color: "var(--c-wait)", pct: r.wait.pct, ms: r.wait.ms },
   ];
   const sumPct = Math.max(100, segs.reduce((acc, s) => acc + s.pct, 0));
   document.getElementById("ratioBar").innerHTML = segs.map(s =>
@@ -369,8 +400,8 @@ function renderRatioBar(a, b, labelText) {
   const sum = DATA.summary || {};
   const hwSum = sum.hardware || {};
   document.getElementById("kpiWall").textContent = fmtMs(sum.wall_ms || totalDur);
-  const waitPct = (sum.breakdown_ms && sum.breakdown_ms.wait_game_next_list) ? sum.breakdown_ms.wait_game_next_list.pct_of_run : 0;
-  document.getElementById("kpiWait").textContent = `${waitPct.toFixed(1)}%`;
+  const whole = computeRangeBreakdown(minTime, maxTime);
+  document.getElementById("kpiWait").textContent = `${whole.wait.pct.toFixed(1)}%`;
   document.getElementById("kpiCpu").textContent = hwSum.cpu_total_pct ? `${hwSum.cpu_total_pct.avg}% / ${hwSum.cpu_total_pct.max}%` : "无数据";
   document.getElementById("kpiGpu").textContent = hwSum.gpu_util_pct ? `${hwSum.gpu_util_pct.avg}% / ${hwSum.gpu_util_pct.max}%` : "N/A";
   document.getElementById("kpiRam").textContent = hwSum.ram_proc_mb ? `${hwSum.ram_proc_mb.max} MB` : "无数据";
@@ -467,13 +498,14 @@ function drawAll() {
   ctx.save();
   ctx.beginPath(); ctx.rect(0, RULER_H, w, h - RULER_H); ctx.clip();
 
-  for (const tr of allTracks) {
+  for (let ti = 0; ti < allTracks.length; ti++) {
+    const tr = allTracks[ti];
     const ty = tr.y - scrollY;
     if (ty + tr.height < RULER_H || ty > h) continue;
 
-    ctx.fillStyle = tr.kind === "hw" ? "#121722" : "#0f1117";
+    ctx.fillStyle = tr.kind === "hw" ? "#101724" : (ti % 2 ? "#0d1119" : "#0a0d13");
     ctx.fillRect(0, ty, w, tr.height);
-    ctx.strokeStyle = "#1e2332";
+    ctx.strokeStyle = "#232c3d";
     ctx.beginPath(); ctx.moveTo(0, ty + tr.height - 0.5); ctx.lineTo(w, ty + tr.height - 0.5); ctx.stroke();
 
     if (tr.kind === "hw") {
@@ -522,28 +554,38 @@ function drawAll() {
       if (s.end < viewStart || s.start > viewEnd) continue;
       const x1 = timeToX(s.start, w);
       const x2 = timeToX(s.end, w);
-      const bw = Math.max(1.5, x2 - x1);
+      const bw = Math.max(3, x2 - x1);
       const isMatch = q && s.name.toLowerCase().includes(q);
       const isSel = selectedSpan && selectedSpan._id === s._id;
       const isMiss = s.cat === "maa_cpp_reco_miss" || (s.args && s.args.hit === false);
 
-      ctx.fillStyle = isMiss ? "#b45309" : tr.color;
-      ctx.globalAlpha = q && !isMatch ? 0.22 : (isMiss ? 0.72 : 0.88);
+      ctx.globalAlpha = q && !isMatch ? 0.18 : 1;
+      ctx.fillStyle = isMiss ? "#5b4326" : tr.color;
       ctx.fillRect(x1, ty + padY, bw, barH);
+      ctx.strokeStyle = isMiss ? "#fbbf24" : "rgba(255,255,255,.45)";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x1 + 0.5, ty + padY + 0.5, Math.max(1, bw - 1), barH - 1);
       ctx.globalAlpha = 1;
 
       if (isSel || isMatch) {
         ctx.strokeStyle = isSel ? "#ffffff" : "#fde047";
-        ctx.lineWidth = isSel ? 2 : 1.2;
+        ctx.lineWidth = isSel ? 2 : 1.5;
         ctx.strokeRect(x1 + 0.5, ty + padY + 0.5, Math.max(2, bw - 1), barH - 1);
       }
 
-      if (bw > 44) {
+      if (bw > 52) {
         ctx.save();
-        ctx.beginPath(); ctx.rect(x1 + 3, ty + padY, bw - 6, barH); ctx.clip();
+        ctx.beginPath(); ctx.rect(x1 + 2, ty + padY, bw - 4, barH); ctx.clip();
+        ctx.font = "600 11px -apple-system, Segoe UI, sans-serif";
+        ctx.textBaseline = "alphabetic";
+        const label = `${s.name} (${fmtMs(s.durMs)})`;
+        const lx = x1 + 5;
+        const ly = ty + padY + barH - 5;
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "rgba(0,0,0,.85)";
+        ctx.strokeText(label, lx, ly);
         ctx.fillStyle = "#ffffff";
-        ctx.font = "11px -apple-system, Segoe UI, sans-serif";
-        ctx.fillText(`${s.name} (${fmtMs(s.durMs)})`, x1 + 4, ty + padY + barH - 6);
+        ctx.fillText(label, lx, ly);
         ctx.restore();
       }
     }
