@@ -6,6 +6,9 @@
       3. Auto-attaches py-spy --native to the Python Agent process for mixed Python+C++ call stacks.
       4. Flushes py-spy cleanly on Ctrl+C (or timeout), stops WPR, and builds timeline_viewer.html + feedback_report.md.
 .EXAMPLE
+    # Elevated PowerShell, auto-launch the client so it inherits the profile env vars:
+    powershell -ExecutionPolicy Bypass -File tools\profile_neural_tower\run_profile_session.ps1 -SkipPySpy -ClientPath "<install dir>\MaaStellaSora.exe"
+.EXAMPLE
     # Run in an elevated (Administrator) PowerShell from the repo root:
     powershell -ExecutionPolicy Bypass -File tools\profile_neural_tower\run_profile_session.ps1
     powershell -ExecutionPolicy Bypass -File tools\profile_neural_tower\run_profile_session.ps1 -DurationSeconds 180
@@ -20,7 +23,8 @@ param(
     [int]$PySpyRate = 100,
     [int]$DurationSeconds = 0,
     [int]$WaitAgentSeconds = 120,
-    [string]$PythonExe = "python"
+    [string]$PythonExe = "python",
+    [string]$ClientPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -115,6 +119,16 @@ try {
             }
         } else {
             Write-Host "[WARN] Skipping ETW (requires Administrator + wpr.exe)." -ForegroundColor Yellow
+        }
+    }
+
+    if ($ClientPath) {
+        if (Test-Path -LiteralPath $ClientPath) {
+            Write-Host ""
+            Write-Host ("[Client] Launching {0} (inherits MAA_NEURAL_PROFILE_DIR)..." -f $ClientPath) -ForegroundColor Cyan
+            Start-Process -FilePath $ClientPath | Out-Null
+        } else {
+            Write-Host ("[WARN] Client not found: {0}" -f $ClientPath) -ForegroundColor Yellow
         }
     }
 

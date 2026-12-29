@@ -90,3 +90,30 @@ python tools\profile_neural_tower\offline_replay.py --debug-dir "<MaaStellaSora 
 优化目标是压低识别占用比例，而不是压缩等游戏时间。
 
 实测结论与后续路线见 [神经网络爬塔性能剖析](../../docs/zh_cn/perf/神经网络爬塔性能剖析.md)。
+
+---
+
+## 六、一键启动
+
+把下面内容存成安装目录下的 `Profile-NeuralTower.cmd`，双击（会自动请求管理员权限）即可：
+脚本会自己拉起客户端、开 ETW，你只需要在游戏里开一局，跑完回窗口按 Enter。
+
+```bat
+@echo off
+chcp 65001 >nul
+set "HERE=%~dp0"
+set "REPO=<仓库根目录绝对路径>"
+set "PY=C:\Python315\python.exe"
+
+net session >nul 2>&1
+if errorlevel 1 (
+  powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+  exit /b
+)
+
+powershell -NoProfile -ExecutionPolicy Bypass -File "%REPO%\tools\profile_neural_tower\run_profile_session.ps1" -SkipPySpy -PythonExe "%PY%" -ClientPath "%HERE%MaaStellaSora.exe"
+pause
+```
+
+要点：`-ClientPath` 让脚本自己启动客户端，环境变量才会被继承；
+`-SkipPySpy` 在没有 py-spy 时跳过混合栈采集，不报错。
