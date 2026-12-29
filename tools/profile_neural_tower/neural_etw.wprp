@@ -11,6 +11,7 @@
         <Keyword Value="ProcessThread" />
         <Keyword Value="Loader" />
         <Keyword Value="SampledProfile" />
+        <Keyword Value="CSwitch" />
       </Keywords>
       <Stacks>
         <Stack Value="SampledProfile" />
@@ -20,7 +21,7 @@
     <Profile
       Id="NeuralTowerProfile.Verbose.File"
       Name="NeuralTowerProfile"
-      Description="CPU sampling with stacks only. CSwitch/ReadyThread/DiskIO are excluded on purpose: they produced ~27 MB/s of ETL on a 27 fps screencap workload."
+      Description="CPU sampling with stacks plus stack-less CSwitch wait analysis. CSwitch/ReadyThread stacks and DiskIO/FileIOInit are excluded: they produced ~21 MB/s of the 27 MB/s ETL on a 32-thread host."
       LoggingMode="File"
       DetailLevel="Light">
       <Collectors>

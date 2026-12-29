@@ -18,9 +18,9 @@ param(
     [switch]$SkipPySpy,
     [int]$AgentPid = 0,
     [int]$PySpyRate = 100,
-    [int]$DurationSeconds = 0,
+    [int]$DurationSeconds = 600,
     [int]$WaitAgentSeconds = 120,
-    [int]$MaxEtlMegabytes = 1024,
+    [int]$MaxEtlMegabytes = 8192,
     [string]$PythonExe = "python",
     [string]$ClientPath = "",
     [string]$InstallDir = ""
@@ -101,7 +101,7 @@ $etlPath = Join-Path $sessionDir "etw_trace.etl"
 $eventsPath = Join-Path $sessionDir "events.jsonl"
 
 try {
-    if ($WithETW -and -not $SkipETW) {
+    if (-not $SkipETW) {
         $wpr = Get-Command wpr.exe -ErrorAction SilentlyContinue
         if ($wpr -and $isAdmin) {
             $status = (& wpr.exe -status 2>&1 | Out-String)
@@ -121,7 +121,7 @@ try {
             Write-Host "[WARN] Skipping ETW (requires Administrator + wpr.exe)." -ForegroundColor Yellow
         }
     } else {
-        Write-Host "[ETW] Skipped. Pass -WithETW if you need C++ kernel stacks (adds GB of trace)." -ForegroundColor Gray
+        Write-Host "[ETW] Skipped by -SkipETW; only the in-process timeline is recorded." -ForegroundColor Gray
     }
 
     if ($ClientPath) {
