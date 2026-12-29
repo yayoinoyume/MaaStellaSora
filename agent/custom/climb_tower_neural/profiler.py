@@ -44,6 +44,7 @@ import time
 from typing import Any
 
 _ENV_ENABLED = "MAA_NEURAL_PROFILE"
+_ARM_FILE = ".arm"
 _ENV_DIR = "MAA_NEURAL_PROFILE_DIR"
 _ENV_PY_SAMPLE = "MAA_NEURAL_PROFILE_PY_SAMPLE"
 _ENV_PY_SAMPLE_HZ = "MAA_NEURAL_PROFILE_PY_SAMPLE_HZ"
@@ -67,8 +68,17 @@ _TRACKS = {
 }
 
 
+def _armed_session_dir() -> str:
+    """Read the one-shot arm file so profiling works without inherited env vars."""
+    path = Path(__file__).resolve().parents[3] / "debug" / "neural_profile" / _ARM_FILE
+    try:
+        return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+    except OSError:
+        return ""
+
+
 def is_profiling_enabled() -> bool:
-    return os.getenv(_ENV_ENABLED, "").strip().lower() in _TRUTHY
+    return os.getenv(_ENV_ENABLED, "").strip().lower() in _TRUTHY or bool(_armed_session_dir())
 
 
 class _WinHardwareProbe:
@@ -1021,7 +1031,7 @@ def get_profiler(app_dir: Path | None = None) -> NeuralProfiler | None:
         return None
     if _active_profiler is not None:
         return _active_profiler
-    override_dir = os.getenv(_ENV_DIR, "").strip()
+    override_dir = os.getenv(_ENV_DIR, "").strip() or _armed_session_dir()
     if override_dir:
         out_dir = Path(override_dir)
     else:

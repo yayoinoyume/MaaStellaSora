@@ -1,30 +1,29 @@
 <#
 .SYNOPSIS
-    Run a coordinated Windows profiling session for MaaStellaSora neural auto-tower:
-      1. Enables in-process Python + MAA Framework C++ timeline & hardware telemetry tracing (MAA_NEURAL_PROFILE=1).
-      2. Starts Windows ETW (WPR) recording for C++ Host + Agent stacks & CSwitch wait analysis.
-      3. Auto-attaches py-spy --native to the Python Agent process for mixed Python+C++ call stacks.
-      4. Flushes py-spy cleanly on Ctrl+C (or timeout), stops WPR, and builds timeline_viewer.html + feedback_report.md.
+    Run a coordinated Windows profiling session for MaaStellaSora neural auto-tower.
+      1. Arms the in-process profiler through a marker file so the agent finds it without
+         relying on inherited environment variables.
+      2. Optionally records ETW (off by default: CSwitch/ReadyThread produced ~27 MB/s).
+      3. Optionally attaches py-spy --native.
+      4. Stops recording, removes the marker, and builds timeline_viewer.html + feedback_report.md.
 .EXAMPLE
-    # Elevated PowerShell, auto-launch the client so it inherits the profile env vars:
     powershell -ExecutionPolicy Bypass -File tools\profile_neural_tower\run_profile_session.ps1 -SkipPySpy -ClientPath "<install dir>\MaaStellaSora.exe"
 .EXAMPLE
-    # Run in an elevated (Administrator) PowerShell from the repo root:
-    powershell -ExecutionPolicy Bypass -File tools\profile_neural_tower\run_profile_session.ps1
-    powershell -ExecutionPolicy Bypass -File tools\profile_neural_tower\run_profile_session.ps1 -DurationSeconds 180
-    powershell -ExecutionPolicy Bypass -File tools\profile_neural_tower\run_profile_session.ps1 -SkipETW
-    powershell -ExecutionPolicy Bypass -File tools\profile_neural_tower\run_profile_session.ps1 -AgentPid 12345
+    powershell -ExecutionPolicy Bypass -File tools\profile_neural_tower\run_profile_session.ps1 -SkipPySpy -WithETW -DurationSeconds 180 -ClientPath "<install dir>\MaaStellaSora.exe"
 #>
 [CmdletBinding()]
 param(
     [switch]$SkipETW,
+    [switch]$WithETW,
     [switch]$SkipPySpy,
     [int]$AgentPid = 0,
     [int]$PySpyRate = 100,
     [int]$DurationSeconds = 0,
     [int]$WaitAgentSeconds = 120,
+    [int]$MaxEtlMegabytes = 1024,
     [string]$PythonExe = "python",
-    [string]$ClientPath = ""
+    [string]$ClientPath = "",
+    [string]$InstallDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -41,29 +40,31 @@ New-Item -ItemType Directory -Force -Path $sessionDir | Out-Null
 Write-Host "=== MaaStellaSora Neural Tower Profiling Session ===" -ForegroundColor Cyan
 Write-Host "Session directory: $sessionDir" -ForegroundColor Green
 
-# Check elevation
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    Write-Host "[WARN] Not running as Administrator. ETW (wpr) and py-spy --native require elevation." -ForegroundColor Yellow
+    Write-Host "[WARN] Not running as Administrator. ETW and py-spy --native require elevation." -ForegroundColor Yellow
 }
 
-# Export environment variables for any client launched from this shell
+if (-not $InstallDir -and $ClientPath) { $InstallDir = Split-Path -Parent $ClientPath }
+$armPath = $null
+if ($InstallDir -and (Test-Path -LiteralPath $InstallDir)) {
+    $armDir = Join-Path $InstallDir "debug\neural_profile"
+    New-Item -ItemType Directory -Force -Path $armDir | Out-Null
+    $armPath = Join-Path $armDir ".arm"
+    Set-Content -LiteralPath $armPath -Value $sessionDir -Encoding UTF8 -NoNewline
+    Write-Host "[ARM] Profiler marker written: $armPath" -ForegroundColor Green
+} else {
+    Write-Host "[WARN] InstallDir unknown; falling back to inherited environment variables only." -ForegroundColor Yellow
+}
+
 $env:MAA_NEURAL_PROFILE = "1"
 $env:MAA_NEURAL_PROFILE_DIR = $sessionDir
 $env:MAA_NEURAL_PROFILE_PY_SAMPLE = "1"
 $env:MAA_NEURAL_PROFILE_HW_SAMPLE = "1"
-
 if (-not $env:_NT_SYMBOL_PATH) {
     $env:_NT_SYMBOL_PATH = "srv*C:\SymCache*https://msdl.microsoft.com/download/symbols"
 }
-
-Write-Host ""
-Write-Host "IMPORTANT: Make sure your MaaStellaSora client (MFA / MXU / MaaPiCli) inherits:" -ForegroundColor Yellow
-Write-Host "  MAA_NEURAL_PROFILE=1" -ForegroundColor White
-Write-Host "  MAA_NEURAL_PROFILE_DIR=$sessionDir" -ForegroundColor White
-Write-Host "Tip: Launch your client from THIS PowerShell window (or set User env vars before starting the client) so timeline.json, hardware_metrics.jsonl, and events.jsonl are written here." -ForegroundColor Gray
-Write-Host ""
 
 function Find-AgentProcess {
     if ($AgentPid -gt 0) {
@@ -80,8 +81,8 @@ function Find-AgentProcess {
 
 $agentProc = Find-AgentProcess
 if (-not $agentProc) {
-    Write-Host "Waiting up to $WaitAgentSeconds seconds for MaaStellaSora Python Agent (agent/main.py) to start..." -ForegroundColor Cyan
-    Write-Host "Start your MaaStellaSora client and begin the Neural Auto-Tower task now." -ForegroundColor Yellow
+    Write-Host "Waiting up to $WaitAgentSeconds seconds for the Python Agent (agent/main.py) to start..." -ForegroundColor Cyan
+    Write-Host "Start the MaaStellaSora client and begin the Neural Auto-Tower task now." -ForegroundColor Yellow
     $deadline = (Get-Date).AddSeconds($WaitAgentSeconds)
     while ((Get-Date) -lt $deadline) {
         $agentProc = Find-AgentProcess
@@ -89,19 +90,18 @@ if (-not $agentProc) {
         Start-Sleep -Milliseconds 500
     }
 }
-
 if ($agentProc) {
-    Write-Host ("[OK] Detected Python Agent PID={0} | Cmd={1}" -f $agentProc.ProcessId, $agentProc.CommandLine) -ForegroundColor Green
+    Write-Host ("[OK] Detected Python Agent PID={0}" -f $agentProc.ProcessId) -ForegroundColor Green
 } else {
-    Write-Host "[WARN] Python Agent process not detected within timeout. Continuing with ETW/in-process collection only." -ForegroundColor Yellow
+    Write-Host "[WARN] Python Agent not detected within timeout; continuing." -ForegroundColor Yellow
 }
 
 $etwStarted = $false
 $etlPath = Join-Path $sessionDir "etw_trace.etl"
+$eventsPath = Join-Path $sessionDir "events.jsonl"
 
 try {
-    # 1. Start ETW via WPR
-    if (-not $SkipETW) {
+    if ($WithETW -and -not $SkipETW) {
         $wpr = Get-Command wpr.exe -ErrorAction SilentlyContinue
         if ($wpr -and $isAdmin) {
             $status = (& wpr.exe -status 2>&1 | Out-String)
@@ -109,40 +109,35 @@ try {
                 Write-Host "[WARN] Canceling stale WPR session..." -ForegroundColor Yellow
                 & wpr.exe -cancel | Out-Null
             }
-            Write-Host "[ETW] Starting WPR with $wprpPath ..." -ForegroundColor Cyan
+            Write-Host "[ETW] Starting WPR with $wprpPath (cap $MaxEtlMegabytes MB)..." -ForegroundColor Cyan
             & wpr.exe -start "${wprpPath}!NeuralTowerProfile" -filemode
             if ($LASTEXITCODE -eq 0) {
                 $etwStarted = $true
                 Write-Host "[OK] ETW recording started." -ForegroundColor Green
             } else {
-                Write-Host "[WARN] WPR failed to start (exit code $LASTEXITCODE). Run check_windows_etw.ps1 to diagnose." -ForegroundColor Yellow
+                Write-Host "[WARN] WPR failed to start (exit code $LASTEXITCODE)." -ForegroundColor Yellow
             }
         } else {
             Write-Host "[WARN] Skipping ETW (requires Administrator + wpr.exe)." -ForegroundColor Yellow
         }
+    } else {
+        Write-Host "[ETW] Skipped. Pass -WithETW if you need C++ kernel stacks (adds GB of trace)." -ForegroundColor Gray
     }
 
     if ($ClientPath) {
         if (Test-Path -LiteralPath $ClientPath) {
-            Write-Host ""
-            Write-Host ("[Client] Launching {0} (inherits MAA_NEURAL_PROFILE_DIR)..." -f $ClientPath) -ForegroundColor Cyan
+            Write-Host ("[Client] Launching {0}" -f $ClientPath) -ForegroundColor Cyan
             Start-Process -FilePath $ClientPath | Out-Null
         } else {
             Write-Host ("[WARN] Client not found: {0}" -f $ClientPath) -ForegroundColor Yellow
         }
     }
 
-    # 2. Run py-spy --native via Python wrapper so Ctrl+C cleanly flushes py-spy output
     $pyspy = Get-Command py-spy -ErrorAction SilentlyContinue
     if (-not $SkipPySpy -and $agentProc -and $pyspy) {
         $rawOut = Join-Path $sessionDir "pyspy_mixed.raw.txt"
         Write-Host ""
-        Write-Host ">>> PROFILING IS ACTIVE (ETW + py-spy --native + In-Process Timeline + Hardware Telemetry) <<<" -ForegroundColor Green
-        if ($DurationSeconds -gt 0) {
-            Write-Host "Recording for $DurationSeconds seconds (or press Ctrl+C early to stop cleanly)..." -ForegroundColor White
-        } else {
-            Write-Host "Let Neural Auto-Tower run for 1 full run (3-5 min), then press Ctrl+C ONCE to flush py-spy and stop ETW..." -ForegroundColor White
-        }
+        Write-Host ">>> PROFILING IS ACTIVE (py-spy + in-process timeline) <<<" -ForegroundColor Green
         $pyWrapper = @'
 import subprocess, sys
 cmd = sys.argv[1:]
@@ -156,36 +151,67 @@ except KeyboardInterrupt:
         proc.terminate()
 '@
         $pySpyArgs = @($pyspy.Source, "record", "--native", "--subprocesses", "--rate", "$PySpyRate", "--format", "raw", "-o", $rawOut, "--pid", "$($agentProc.ProcessId)")
-        if ($DurationSeconds -gt 0) {
-            $pySpyArgs += @("--duration", "$DurationSeconds")
-        }
+        if ($DurationSeconds -gt 0) { $pySpyArgs += @("--duration", "$DurationSeconds") }
         & $PythonExe -c $pyWrapper @pySpyArgs
     } else {
-        if (-not $SkipPySpy -and -not $pyspy) {
-            Write-Host "[WARN] py-spy not found in PATH. Install via 'pip install py-spy' for mixed Python+C++ call stacks." -ForegroundColor Yellow
-        }
         Write-Host ""
-        Write-Host ">>> PROFILING IS ACTIVE <<<" -ForegroundColor Green
-        if ($DurationSeconds -gt 0) {
-            Write-Host "Recording for $DurationSeconds seconds..." -ForegroundColor White
-            Start-Sleep -Seconds $DurationSeconds
-        } else {
-            Read-Host "Press ENTER when you are ready to stop profiling and generate the feedback report"
+        Write-Host ">>> PROFILING IS ACTIVE (in-process timeline + hardware telemetry) <<<" -ForegroundColor Green
+        Write-Host "Play one run, then press ENTER in this window to stop." -ForegroundColor White
+        if ($DurationSeconds -gt 0) { Write-Host "Auto-stop after $DurationSeconds seconds." -ForegroundColor Gray }
+        if ($etwStarted) { Write-Host "ETL size guard: stop at $MaxEtlMegabytes MB." -ForegroundColor Gray }
+
+        $stop = $null
+        $deadline = if ($DurationSeconds -gt 0) { (Get-Date).AddSeconds($DurationSeconds) } else { $null }
+        $warned = $false
+        while (-not $stop) {
+            if ($deadline -and (Get-Date) -ge $deadline) { $stop = "timeout" }
+            if ($etwStarted -and (Test-Path -LiteralPath $etlPath)) {
+                $mb = (Get-Item -LiteralPath $etlPath).Length / 1MB
+                if ($mb -gt $MaxEtlMegabytes) { $stop = ("etl-size " + [int]$mb + " MB") }
+            }
+            if (-not $warned -and -not (Test-Path $eventsPath) -and $agentProc) {
+                $age = ((Get-Date) - $agentProc.CreationDate).TotalSeconds
+                if ($age -gt 20) {
+                    Write-Host "[WARN] 20s after the agent started, events.jsonl is still missing." -ForegroundColor Yellow
+                    Write-Host "       The profiler did not load in the agent process." -ForegroundColor Yellow
+                    $warned = $true
+                }
+            }
+            try {
+                if ([Console]::KeyAvailable) {
+                    if ([Console]::ReadKey($true).Key -eq 'Enter') { $stop = "enter" }
+                }
+            } catch {
+                Start-Sleep -Seconds 1
+            }
+            if (-not $stop) { Start-Sleep -Milliseconds 500 }
         }
+        Write-Host ("[STOP] reason: {0}" -f $stop) -ForegroundColor Cyan
     }
 }
 finally {
     Write-Host ""
-    Write-Host "Stopping ETW and generating feedback artifacts..." -ForegroundColor Cyan
+    Write-Host "Stopping recording and generating artifacts..." -ForegroundColor Cyan
 
     if ($etwStarted) {
-        Write-Host "[ETW] Stopping WPR and merging symbols -> $etlPath (this may take 10-30s)..." -ForegroundColor Cyan
+        Write-Host "[ETW] Stopping WPR -> $etlPath ..." -ForegroundColor Cyan
         & wpr.exe -stop $etlPath
         if ($LASTEXITCODE -eq 0) {
-            Write-Host "[OK] ETW trace saved: $etlPath" -ForegroundColor Green
+            Write-Host "[OK] ETW trace saved." -ForegroundColor Green
         } else {
             Write-Host "[WARN] WPR stop returned exit code $LASTEXITCODE." -ForegroundColor Yellow
         }
+    }
+
+    if ($armPath -and (Test-Path -LiteralPath $armPath)) {
+        Remove-Item -LiteralPath $armPath -Force -ErrorAction SilentlyContinue
+        Write-Host "[ARM] Profiler marker removed." -ForegroundColor Gray
+    }
+
+    if (-not (Test-Path $eventsPath)) {
+        Write-Host "[FAIL] events.jsonl was never written; the agent did not load the profiler." -ForegroundColor Red
+        Write-Host "       Verify the marker existed before the task started," -ForegroundColor Yellow
+        Write-Host "       and that <install>\agent\custom\climb_tower_neural\profiler.py is present." -ForegroundColor Yellow
     }
 
     Write-Host "Running profile analyzer..." -ForegroundColor Cyan
@@ -194,10 +220,6 @@ finally {
 
 Write-Host ""
 Write-Host "=== Profiling Session Complete ===" -ForegroundColor Green
-Write-Host "Visual NLE Workbench (double-click to open): $(Join-Path $sessionDir 'timeline_viewer.html')" -ForegroundColor Cyan
-Write-Host "Feedback report (paste or upload this):      $(Join-Path $sessionDir 'feedback_report.md')" -ForegroundColor White
-Write-Host "Feedback zip (upload all light files):       $(Join-Path $sessionDir 'feedback_package.zip')" -ForegroundColor White
-Write-Host "Perfetto timeline (https://ui.perfetto.dev): $(Join-Path $sessionDir 'timeline.json')" -ForegroundColor White
-if (Test-Path $etlPath) {
-    Write-Host "ETW trace (open in Windows Performance Analyzer): $etlPath" -ForegroundColor White
-}
+Write-Host "Timeline viewer:  $(Join-Path $sessionDir 'timeline_viewer.html')" -ForegroundColor Cyan
+Write-Host "Feedback report:  $(Join-Path $sessionDir 'feedback_report.md')" -ForegroundColor White
+Write-Host "Session dir:      $sessionDir" -ForegroundColor White

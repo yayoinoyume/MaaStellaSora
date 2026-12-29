@@ -20,7 +20,9 @@ def _bindings():
 
 
 def _profiling_enabled():
-    return os.getenv("MAA_NEURAL_PROFILE", "").strip().lower() in ("1", "true", "yes", "on")
+    if os.getenv("MAA_NEURAL_PROFILE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    return (Path(__file__).resolve().parents[3] / "debug" / "neural_profile" / ".arm").is_file()
 
 
 def register_lazy_callbacks():

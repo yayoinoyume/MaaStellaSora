@@ -117,3 +117,30 @@ pause
 
 要点：`-ClientPath` 让脚本自己启动客户端，环境变量才会被继承；
 `-SkipPySpy` 在没有 py-spy 时跳过混合栈采集，不报错。
+
+---
+
+## 七、接线方式与资源上限（2026-12 修订）
+
+上一版默认开启 ETW，在 27 fps 截图负载下 `CSwitch + ReadyThread` 带栈采集达到约 27 MB/s，
+56 分钟写出了 93 GB 的 ETL，而进程内 profiler 因为环境变量没传进 agent 进程，一条记录都没采到。
+现在改成：
+
+1. **profiler 用标记文件启动**，不再依赖环境变量继承。
+   `run_profile_session.ps1` 会在 `<安装目录>\debug\neural_profile\.arm` 写入本次会话目录，
+   agent 里的 `profiler.py` 与 `__init__.py` 都读这个文件；录制结束自动删除。
+2. **ETW 默认关闭**。需要 C++ 内核栈时显式加 `-WithETW`。
+3. **ETW 瘦身**：只保留 `SampledProfile` 栈，去掉 `CSwitch` / `ReadyThread` / `DiskIO` / `FileIOInit`。
+4. **ETL 看门狗**：超过 `-MaxEtlMegabytes`（默认 1024 MB）自动停止录制。
+5. **启动后 20 秒自检**：agent 已启动但 `events.jsonl` 仍不存在时直接告警，
+   不再出现「跑完才发现没采到」。
+
+常用命令：
+
+```powershell
+# 只采进程内时间线（推荐，几 MB 级）
+powershell -ExecutionPolicy Bypass -File tools\profile_neural_tower\run_profile_session.ps1 -SkipPySpy -ClientPath "<安装目录>\MaaStellaSora.exe"
+
+# 需要 C++ 内核栈时
+powershell -ExecutionPolicy Bypass -File tools\profile_neural_tower\run_profile_session.ps1 -SkipPySpy -WithETW -DurationSeconds 180 -MaxEtlMegabytes 512 -ClientPath "<安装目录>\MaaStellaSora.exe"
+```
