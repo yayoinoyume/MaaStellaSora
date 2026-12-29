@@ -855,6 +855,41 @@ def _aggregate_spans(events: list[dict[str, Any]], *, track: str | None = None, 
     return rows
 
 
+def _exclusive_by_bucket(spans: list[dict[str, Any]], bucket_of) -> tuple[dict[str, float], dict[str, float]]:
+    """Split the wall clock into non-overlapping slices, each owned by the innermost span."""
+    points: list[tuple[float, int, float, int]] = []
+    for index, span in enumerate(spans):
+        start = span["ts"]
+        end = start + span["dur"]
+        points.append((start, 1, -span["dur"], index))
+        points.append((end, 0, 0.0, index))
+    points.sort()
+    exclusive = [0.0] * len(spans)
+    stack: list[int] = []
+    previous = points[0][0]
+    for moment, kind, _size, index in points:
+        gap = moment - previous
+        if gap > 0 and stack:
+            exclusive[stack[-1]] += gap
+        previous = moment
+        if kind == 1:
+            stack.append(index)
+        else:
+            try:
+                stack.remove(index)
+            except ValueError:
+                pass
+    owned: dict[str, float] = defaultdict(float)
+    covered: dict[str, float] = defaultdict(float)
+    for index, span in enumerate(spans):
+        bucket = bucket_of(span)
+        if not bucket:
+            continue
+        covered[bucket] += span["dur"]
+        owned[bucket] += exclusive[index]
+    return owned, covered
+
+
 def _build_summary(
     events: list[dict[str, Any]],
     *,
@@ -906,20 +941,44 @@ def _build_summary(
         elif track == "next_list" or cat == "wait_game":
             by_bucket["wait_game_next_list"].append((start, end))
 
+    def bucket_of(span: dict[str, Any]) -> str:
+        track = span.get("track", "")
+        cat = span.get("cat", "")
+        if track == "py_nn":
+            return "python_nn"
+        if track == "py_io":
+            return "python_io"
+        if track == "py_ipc":
+            return "python_to_maa_ipc"
+        if track in ("py_callback", "py_logic"):
+            return "python_callbacks_total"
+        if track == "maa_reco":
+            return "maa_cpp_reco"
+        if track == "maa_action":
+            return "maa_cpp_action"
+        if track == "next_list" or cat == "wait_game":
+            return "wait_game_next_list"
+        if track == "pipeline_node":
+            return "pipeline_node"
+        return ""
+
+    owned, covered = _exclusive_by_bucket(spans, bucket_of)
+    wall_ms = wall_us / 1000.0
     breakdown = {}
-    for key, ivs in by_bucket.items():
-        ms = _merge_intervals(ivs) / 1000.0
+    for key in set(owned) | set(covered):
+        own_ms = owned.get(key, 0.0) / 1000.0
+        covered_ms = covered.get(key, 0.0) / 1000.0
         breakdown[key] = {
-            "wall_covered_ms": round(ms, 2),
-            "pct_of_run": round(100.0 * ms / (wall_us / 1000.0), 2),
+            "wall_covered_ms": round(own_ms, 2),
+            "inclusive_ms": round(covered_ms, 2),
+            "pct_of_run": round(100.0 * own_ms / wall_ms, 2),
         }
 
-    cb_ms = breakdown.get("python_callbacks_total", {}).get("wall_covered_ms", 0.0)
-    ipc_ms = breakdown.get("python_to_maa_ipc", {}).get("wall_covered_ms", 0.0)
-    py_self_ms = max(0.0, cb_ms - ipc_ms)
+    py_self_ms = breakdown.get("python_callbacks_total", {}).get("wall_covered_ms", 0.0)
     breakdown["python_self_estimated"] = {
         "wall_covered_ms": round(py_self_ms, 2),
-        "pct_of_run": round(100.0 * py_self_ms / (wall_us / 1000.0), 2),
+        "inclusive_ms": round(py_self_ms, 2),
+        "pct_of_run": round(100.0 * py_self_ms / wall_ms, 2),
     }
 
     return {
@@ -974,13 +1033,21 @@ def _render_summary_markdown(summary: dict[str, Any]) -> str:
         f"- **Total Wall Time**: `{summary.get('wall_ms', 0.0)} ms` ({summary.get('wall_ms', 0.0) / 1000.0:.2f} s)",
         f"- **Recorded Events / Spans**: `{summary.get('event_count', 0)}` / `{summary.get('span_count', 0)}`",
         "",
-        "## Critical Path & Category Coverage (Merged Wall Intervals)",
+        "## Critical Path & Category Coverage (Exclusive Self Time)",
         "",
-        "| Category | Covered Wall Time (ms) | % of Run |",
-        "|---|---:|---:|",
+        "Each bucket owns only the slices where it is the innermost span, so the percentages add up to ~100%.",
+        "",
+        "| Category | Exclusive (ms) | Inclusive (ms) | % of Run |",
+        "|---|---:|---:|---:|",
     ]
+    total_self = 0.0
     for cat, stats in summary.get("breakdown_ms", {}).items():
-        lines.append(f"| `{cat}` | {stats['wall_covered_ms']} | {stats['pct_of_run']}% |")
+        if cat == "python_self_estimated":
+            continue
+        total_self += stats["pct_of_run"]
+        inclusive = stats.get("inclusive_ms", stats["wall_covered_ms"])
+        lines.append(f"| `{cat}` | {stats['wall_covered_ms']} | {inclusive} | {stats['pct_of_run']}% |")
+    lines.append(f"| **Total** |  |  | **{round(total_self, 2)}%** |")
 
     hw = summary.get("hardware") or {}
     if len(hw) > 1:

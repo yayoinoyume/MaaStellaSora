@@ -147,7 +147,17 @@ def _detect_suspicious_patterns(summary: dict[str, Any]) -> list[str]:
     py_self_pct = breakdown.get("python_self_estimated", {}).get("pct_of_run", 0.0)
     io_pct = breakdown.get("python_io", {}).get("pct_of_run", 0.0)
     wait_pct = breakdown.get("wait_game_next_list", {}).get("pct_of_run", 0.0)
+    reco_pct = breakdown.get("maa_cpp_reco", {}).get("pct_of_run", 0.0)
+    pipeline_pct = breakdown.get("pipeline_node", {}).get("pct_of_run", 0.0)
 
+    if reco_pct > 40.0:
+        alerts.append(
+            f"MAA C++ 识别独占 {reco_pct}%：识别调用次数过多或单次识别过慢，优先看第 6 节的调用次数，合并同帧识别、缩小 ROI 或缓存结果。"
+        )
+    if pipeline_pct > 20.0:
+        alerts.append(
+            f"Pipeline 节点等待独占 {pipeline_pct}%：这部分不是 OCR/模板匹配本身，检查 post_delay、post_wait_freezes 与 timeout 是否可缩短。"
+        )
     if ipc_pct > 25.0:
         alerts.append(
             f"Python -> MAA IPC (`run_recognition`/`run_task`) 占总耗时 {ipc_pct}%：建议检查高频 OCR/模板匹配节点是否可缩小 ROI、合并识别或缓存结果。"
@@ -299,11 +309,19 @@ def analyze_session(session_dir: Path, *, create_zip: bool = True) -> Path:
         "",
         "## 3. 关键路径分类占比（等游戏 vs MAA C++ vs Python）",
         "",
-        "| 分类 | 覆盖墙钟耗时 (ms) | 占总运行时间比例 |",
-        "|---|---:|---:|",
+        "独占耗时按最内层事件归属，各类别互不重叠、合计约 100%；包含子调用列用于看嵌套总量。",
+        "",
+        "| 分类 | 独占耗时 (ms) | 包含子调用 (ms) | 占总运行时间比例 |",
+        "|---|---:|---:|---:|",
     ])
+    total_self = 0.0
     for cat, stats in summary.get("breakdown_ms", {}).items():
-        lines.append(f"| `{cat}` | {stats['wall_covered_ms']} | {stats['pct_of_run']}% |")
+        if cat == "python_self_estimated":
+            continue
+        total_self += stats["pct_of_run"]
+        inclusive = stats.get("inclusive_ms", stats["wall_covered_ms"])
+        lines.append(f"| `{cat}` | {stats['wall_covered_ms']} | {inclusive} | {stats['pct_of_run']}% |")
+    lines.append(f"| **合计** |  |  | **{round(total_self, 2)}%** |")
 
     hw = summary.get("hardware") or {}
     if len(hw) > 1:
